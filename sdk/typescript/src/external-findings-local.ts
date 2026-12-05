@@ -66,6 +66,10 @@ import {
   tenzaiSourceRepository,
 } from "./tenzai-findings.js";
 import {
+  apiiroReportFormat,
+  apiiroSourceRepository,
+} from "./apiiro-findings.js";
+import {
   guardianFindingRepository,
   guardianSelectionFormat,
 } from "./semgrep-guardian-findings.js";
@@ -968,6 +972,7 @@ export async function prepareLocalImport(
       | { provider: "tenable" }
       | { provider: "crowdstrike" }
       | { provider: "tenzai" }
+      | { provider: "apiiro" }
       | { provider: Provider }
     ),
   dependencies: LocalExternalImportDependencies,
@@ -999,6 +1004,7 @@ export async function prepareLocalImport(
     ["tenable", tenableReportFormat],
     ["crowdstrike", crowdstrikeReportFormat],
     ["tenzai", tenzaiReportFormat],
+    ["apiiro", apiiroReportFormat],
   ] as const)
     if (
       options.provider !== provider &&
@@ -1067,6 +1073,17 @@ export async function prepareLocalImport(
       [...readerSources, ...parsedSources],
     );
     await requireFetchRemote(source, "tenzai");
+    return preparedLocalStorage(current, options, context, dependencies, true, {
+      sourceRepositories: [source],
+    });
+  }
+  if (options.provider === "apiiro") {
+    const source = apiiroSourceRepository(
+      current,
+      options.sourceRepositoryUrl,
+      [...readerSources, ...parsedSources],
+    );
+    await requireFetchRemote(source, "apiiro");
     return preparedLocalStorage(current, options, context, dependencies, true, {
       sourceRepositories: [source],
     });
