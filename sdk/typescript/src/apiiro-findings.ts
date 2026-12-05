@@ -83,8 +83,11 @@ function weaknessId(value: string, exact = false) {
 
 function sastEvidence(risk: Risk) {
   return {
-    // ruleName is the Apiiro policy that raised the risk, not the issue.
-    title: requiredText(risk["issueTitle"], "Apiiro SAST issue title"),
+    // The issue title is nullable; ruleName is the policy that raised the risk.
+    title:
+      text(risk["issueTitle"]) ??
+      text(risk["findingName"]) ??
+      requiredText(risk["ruleName"], "Apiiro SAST issue title"),
     description: text(risk["description"]),
     details: {
       kind: "sast",
@@ -194,7 +197,8 @@ function riskEvidence(risk: Risk) {
       ? secretEvidence(risk)
       : risk["dependencyName"] !== undefined
         ? ossEvidence(risk, path)
-        : risk["issueTitle"] !== undefined
+        : risk["issueTitle"] !== undefined ||
+            risk["riskCategory"] === "SAST findings"
           ? sastEvidence(risk)
           : null;
   if (!category)
@@ -252,20 +256,21 @@ export async function readApiiroFindings(
     license_risks: 0,
     without_vulnerabilities: 0,
   };
-  const risks = reportRisks(await readScannerJson(path))
-    .map((risk) => record(risk, "Apiiro risk"))
-    .filter((risk) => {
-      const reason = skipReason(risk);
-      if (reason) skipped[reason] += 1;
-      return !reason;
-    });
-  for (const risk of risks) {
+  const exported = reportRisks(await readScannerJson(path)).map((risk) =>
+    record(risk, "Apiiro risk"),
+  );
+  for (const risk of exported) {
     const url = text(riskRepository(risk)?.["url"]);
     if (url && repositoryUrlKey(url) !== repositoryUrlKey(repositoryUrl))
       throw new CodexSecurityError(
         "Apiiro risks must belong to --source-repository-url. Export one repository per file with filters[RepositoryID].",
       );
   }
+  const risks = exported.filter((risk) => {
+    const reason = skipReason(risk);
+    if (reason) skipped[reason] += 1;
+    return !reason;
+  });
   return normalizeRecords(
     risks,
     riskEvidence,
@@ -300,14 +305,19 @@ export function apiiroSourceRepository(
   for (const { source_finding_id, evidence } of input.findings) {
     validateExternalEvidence(evidence, "local");
     const data = evidence.source_data;
+    const risk = record(data?.["risk"], "Apiiro retained risk");
     if (
       data?.["format"] !== apiiroReportFormat ||
-      record(data["risk"], "Apiiro retained risk")["id"] !==
-        source_finding_id ||
-      !sameRepository(evidence.details?.repository?.url)
+      risk["id"] !== source_finding_id ||
+      !sameRepository(evidence.details?.repository?.url) ||
+      !sameRepository(riskRepository(risk)?.["url"])
     )
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",
+      );
+    if (JSON.stringify(retainedRisk(risk)) !== JSON.stringify(risk))
+      throw new CodexSecurityError(
+        "Apiiro findings must not retain secret previews or censored lines.",
       );
   }
   return { url };

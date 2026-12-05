@@ -31,19 +31,21 @@ python3 examples/apiiro/export.py --category sast \
 ```
 
 Use `--category oss` or `--category secrets` for the other risk types, each in
-its own file. Set `SOURCE_REPOSITORY_URL` to the repository's HTTP(S) clone URL.
-It must match the repository URL in the export and a configured Git fetch remote
-of the selected checkout.
+its own file. Set `TARGET_CHECKOUT` to the local checkout of the exported
+repository, not the Codex Security source checkout, and `SOURCE_REPOSITORY_URL`
+to that repository's HTTP(S) clone URL. The URL must match the repository URL in
+the export and a configured Git fetch remote of the checkout.
 
 ```sh
 codex-security publish findings "$report_dir/apiiro-sast.json" \
-  --provider apiiro --to local --repository . \
+  --provider apiiro --to local --repository "$TARGET_CHECKOUT" \
   --source-repository-url "$SOURCE_REPOSITORY_URL" \
   --source-key "apiiro/$APIIRO_REPOSITORY_ID" --dry-run --format json
 ```
 
 Review the repository, source key, findings and exclusions. Remove `--dry-run`
-to save, then run `codex-security findings imported . --format json` to read
+to save, then run
+`codex-security findings imported "$TARGET_CHECKOUT" --format json` to read
 back the stored evidence. No Apiiro credentials are needed to import a saved
 file. See the [synthetic export](../../examples/apiiro/findings.json) for an
 example of the accepted JSON.
@@ -65,7 +67,8 @@ Every finding also keeps the risk level, repository URL and branch, file path
 and line, Apiiro risk link, risk status and policy name. The scanners that
 reported the risk are stored as the scanner origin, so findings that Apiiro
 ingested from another scanner stay labelled with that scanner. The Apiiro risk
-is retained under `evidence.source_data.risk`.
+is retained under `evidence.source_data.risk`. A SAST risk without an issue
+title uses its finding name, then its policy name.
 
 Apiiro status and triage do not set a Codex verdict: new local assessments
 start as `not_assessed`.

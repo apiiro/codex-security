@@ -218,7 +218,12 @@ test("Apiiro imports secrets without their previews", async () => {
 test("Apiiro excludes risks without a repository and rejects another repository", async () => {
   const result = await read([
     { ...secret, entity: null },
-    { ...sast, id: "unsupported", issueTitle: undefined },
+    {
+      ...sast,
+      id: "unsupported",
+      issueTitle: undefined,
+      riskCategory: "Infrastructure",
+    },
     { ...sast, id: "severity", riskLevel: "AutoIgnored" },
     { ...sast, id: "informational", riskLevel: "Informational" },
     {
@@ -244,6 +249,27 @@ test("Apiiro excludes risks without a repository and rejects another repository"
   const other = structuredClone(sast) as { entity: { details: Risk } };
   other.entity.details["url"] = "https://github.com/example/other";
   await expect(read([sast, other])).rejects.toThrow(/one repository/u);
+  for (const skipped of [
+    { ...other, triageResult: "FalsePositive" },
+    { ...license, entity: other.entity },
+  ])
+    await expect(read([sast, skipped])).rejects.toThrow(/one repository/u);
+});
+
+test("Apiiro imports SAST risks without an issue title", async () => {
+  const { findingName: _, ...unnamed } = sast;
+  const result = await read([
+    { ...sast, id: "missing", issueTitle: undefined },
+    { ...sast, id: "null", issueTitle: null },
+    { ...unnamed, id: "policy", issueTitle: " " },
+  ]);
+  expect(result.excluded).toEqual([]);
+  expect(result.findings.map((row) => row.evidence.title)).toEqual([
+    sast["findingName"] as string,
+    sast["findingName"] as string,
+    "SAST findings in code",
+  ]);
+  expect(result.findings[0]!.evidence.details?.kind).toBe("sast");
 });
 
 test("the CLI imports Apiiro pages without exclusions and updates on replay", async () => {
@@ -304,6 +330,33 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await expect(fixture.prepareNormalized(wrongRepository)).rejects.toThrow(
     /repository/u,
   );
+  const nativeRepository = structuredClone(preview);
+  (
+    nativeRepository.findings[0]!.evidence.source_data!["risk"] as {
+      entity: { details: Risk };
+    }
+  ).entity.details["url"] = "https://github.com/example/other";
+  await expect(fixture.prepareNormalized(nativeRepository)).rejects.toThrow(
+    /repository/u,
+  );
+  await fixture.writeJson([secret]);
+  const secrets = (await fixture.prepare()).preview;
+  await fixture.prepareNormalized(secrets);
+  for (const previews of [
+    { previewLines: ["synthetic preview"] },
+    { appearances: [{ censoredLines: ["synthetic preview"] }] },
+    { changeLog: [{ censoredLines: ["synthetic preview"] }] },
+  ]) {
+    const withPreviews = structuredClone(secrets);
+    Object.assign(
+      withPreviews.findings[0]!.evidence.source_data!["risk"] as Risk,
+      previews,
+    );
+    await expect(fixture.prepareNormalized(withPreviews)).rejects.toThrow(
+      /secret previews/u,
+    );
+  }
+  await fixture.writeJson([sast]);
   fixture.git(
     "remote",
     "set-url",
