@@ -2001,6 +2001,8 @@ For Tenable One Code Repository findings, use `--provider tenable --to local` an
 
 For Tenzai Test findings, export all pages with `tenzai --output json finding list --test-id UUID --paginate`, then use `--provider tenzai --to local` and `--source-repository-url` for the verified source repository. The URL must match a Git fetch remote of the selected checkout. Native code references and runtime evidence are retained without guessing checkout locations. [Tenzai export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/tenzai.md)
 
+For Apiiro risks, save the SAST, OSS or secrets risk pages of one repository, then use `--provider apiiro --to local` and `--source-repository-url` for that repository. The URL must match the export and a Git fetch remote of the selected checkout. AI-triaged false-positive SAST risks and OSS license risks are left out and counted under `report.skipped` in JSON output, and secret previews are not stored. [Apiiro export and import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/apiiro.md)
+
 For CrowdStrike FCS CLI 4.x IaC reports, use `--provider crowdstrike --to local` and select the directory where FCS ran with `--repository`. It does not need to be a Git checkout, but each scanned file must be unchanged since the scan. Add `--source-repository-url` to record the repository; it must match a fetch remote when the directory is a Git checkout. A `git::https://` report names its repository, and a different `--source-repository-url` stops the import. [CrowdStrike import guide](https://github.com/openai/codex-security/blob/main/docs/scanner-imports/crowdstrike.md)
 
 Local readback uses `findings imported [PATH]`. The path defaults to the current

@@ -1,0 +1,353 @@
+import { expect, mock, test } from "bun:test";
+import examplePages from "../../../examples/apiiro/findings.json";
+import { readApiiroFindings } from "../src/apiiro-findings.js";
+import { main } from "../src/cli.js";
+import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
+import {
+  prepareExternalPublication,
+  prepareNormalizedExternalPublication,
+  type NormalizedExternalPublicationOptions,
+} from "../src/external-findings-publish.js";
+import { dependencies as cliDependencies } from "./cli-fixtures.js";
+import {
+  createAndReplayFinding,
+  localReportFixture,
+  updateStoredFinding,
+} from "./external-findings-local-helpers.js";
+import { createCliTest } from "./support/cli-run.js";
+
+const repositoryUrl = "https://github.com/example/project";
+const source = {
+  provider: "apiiro",
+  sourceKey: "example-project-main",
+  sourceRepositoryUrl: repositoryUrl,
+} as const;
+type Risk = Record<string, unknown>;
+const risks = examplePages.flatMap((page) => page.items as Risk[]);
+const [sast, falsePositive, thirdParty, oss, license, secret] = risks as [
+  Risk,
+  Risk,
+  Risk,
+  Risk,
+  Risk,
+  Risk,
+];
+
+function checkout() {
+  return localReportFixture("apiiro.json", source, { remote: repositoryUrl });
+}
+
+async function read(report: unknown) {
+  await using fixture = await checkout();
+  await fixture.writeJson(report);
+  return await readApiiroFindings(fixture.file, repositoryUrl);
+}
+
+test("Apiiro reads every page and leaves out AI false positives and license risks", async () => {
+  const result = await read(examplePages);
+  expect(result.read).toBe(4);
+  expect(result.findings.map((row) => row.source_finding_id)).toEqual(
+    [sast, thirdParty, oss, secret].map((risk) => risk["id"] as string),
+  );
+  expect(result.excluded).toEqual([]);
+  expect(falsePositive["triageResult"]).toBe("FalsePositive");
+  expect(license["riskCategory"]).toBe("OSS licenses");
+  expect(result.report).toEqual({
+    format: "apiiro-risks/v1",
+    repositoryUrl,
+    skipped: {
+      false_positives: 1,
+      license_risks: 1,
+      without_vulnerabilities: 0,
+    },
+  });
+});
+
+test("Apiiro accepts one page, an array of pages and an array of risks", async () => {
+  const ids = [sast["id"], oss["id"]];
+  for (const report of [
+    { items: [sast, oss], next: null },
+    [{ items: [sast], next: "token" }, { items: [oss] }],
+    [sast, oss],
+  ]) {
+    const { findings } = await read(report);
+    expect(findings.map((row) => row.source_finding_id)).toEqual(
+      ids as string[],
+    );
+  }
+  for (const report of [{ error: "HTTP 401" }, { items: "none" }, [1]])
+    await expect(read(report)).rejects.toThrow(/Apiiro/u);
+});
+
+test("Apiiro maps SAST risks and labels third-party scanners", async () => {
+  const { findings } = await read([sast, thirdParty]);
+  expect(findings[0]!.evidence).toMatchObject({
+    title: "SQL query built from request input",
+    severity: "high",
+    description: sast["description"],
+    url: sast["apiiroRiskUrl"],
+    branch: "main",
+    locations: [{ path: "src/db/query.ts", line: 42 }],
+    source_data: { risk: sast },
+    details: {
+      kind: "sast",
+      repository: {
+        url: repositoryUrl,
+        id: "example-project-main",
+        name: "project",
+      },
+      source_status: "Open",
+      scanner_origin: "Apiiro AI SAST",
+      scanner_verdict: "TruePositive",
+      rule: { name: "SAST findings in code" },
+      weakness_ids: ["CWE-89"],
+      remediation_instructions: "Use a parameterized query.",
+    },
+  });
+  expect(findings[1]!.evidence).toMatchObject({
+    locations: [{ path: "src/web/render.ts", line: 7 }],
+    details: {
+      scanner_origin: "Semgrep Code",
+      scanner_verdict: "Skipped",
+      weakness_ids: ["CWE-79"],
+    },
+  });
+});
+
+test("Apiiro keeps every AI triage result except false positives", async () => {
+  const { triageResult: _, ...untriaged } = sast;
+  const result = await read([
+    { ...untriaged, id: "untriaged" },
+    ...["TruePositive", "Skipped", "NeedsManualReview", "FalsePositive"].map(
+      (triageResult) => ({ ...sast, id: triageResult, triageResult }),
+    ),
+  ]);
+  expect(
+    result.findings.map((row) => [
+      row.source_finding_id,
+      row.evidence.details?.scanner_verdict ?? null,
+    ]),
+  ).toEqual([
+    ["untriaged", null],
+    ["TruePositive", "TruePositive"],
+    ["Skipped", "Skipped"],
+    ["NeedsManualReview", "NeedsManualReview"],
+  ]);
+  expect(result.read).toBe(4);
+  expect(result.excluded).toEqual([]);
+});
+
+test("Apiiro splits OSS identifiers and the dependency name and version", async () => {
+  const vulnerability = (oss["vulnerabilities"] as Risk[])[0]!;
+  const result = await read([
+    oss,
+    { ...oss, id: "single", vulnerabilities: [vulnerability] },
+    { ...oss, id: "maven", dependencyName: "org.example:library: 2.0.0" },
+    { ...oss, id: "unversioned", dependencyName: "example-parser" },
+    { ...oss, id: "empty", vulnerabilities: [] },
+    { ...oss, id: "licensed", riskCategory: "OSS licenses" },
+  ]);
+  const [many, single, maven, unversioned] = result.findings.map(
+    (row) => row.evidence,
+  );
+  expect(many).toMatchObject({
+    title: "example-parser 1.2.0: 2 vulnerabilities",
+    severity: "high",
+    advisory_ids: ["CVE-2026-10001", "GHSA-aaaa-bbbb-cccc", "CVE-2026-10002"],
+    packages: [
+      {
+        name: "example-parser",
+        installed_version: "1.2.0",
+        manifest_path: "package.json",
+        fixed_versions: ["1.2.4", "1.3.0"],
+      },
+    ],
+    locations: [{ path: "package.json" }],
+    details: {
+      kind: "advisory",
+      advisory: { source: "repository" },
+      repository: { url: repositoryUrl },
+      scanner_origin: "Apiiro, Dependabot",
+      weakness_ids: ["CWE-1321", "CWE-400"],
+    },
+  });
+  expect(many!.locations).toEqual([{ path: "package.json", line: null }]);
+  expect(many!.description).toContain(
+    "Denial of service in example-parser (CVE-2026-10002)",
+  );
+  expect(single!.title).toBe(
+    "example-parser 1.2.0: Prototype pollution in example-parser",
+  );
+  expect(maven!.packages![0]).toMatchObject({
+    name: "org.example:library",
+    installed_version: "2.0.0",
+  });
+  expect(unversioned!.packages![0]!.name).toBe("example-parser");
+  expect(unversioned!.packages![0]!.installed_version ?? null).toBeNull();
+  expect(result.read).toBe(4);
+  expect(result.excluded).toEqual([]);
+  expect(result.report!["skipped"]).toEqual({
+    false_positives: 0,
+    license_risks: 1,
+    without_vulnerabilities: 1,
+  });
+});
+
+test("Apiiro imports secrets without their previews", async () => {
+  const { findings } = await read([secret]);
+  const evidence = findings[0]!.evidence;
+  expect(evidence).toMatchObject({
+    title: "Generic secret",
+    severity: "critical",
+    code_revision: secret["commitSha"],
+    locations: [{ path: "config/settings.yaml" }],
+    details: {
+      kind: "secret",
+      scanner_origin: "Apiiro",
+      secret: { type: "GenericSecret", validation_status: "Valid" },
+    },
+    source_data: {
+      risk: { id: secret["id"], appearances: [{ branchName: "main" }] },
+    },
+  });
+  const stored = JSON.stringify(findings);
+  for (const preview of ["previewLines", "censoredLines", "****"])
+    expect(stored).not.toContain(preview);
+});
+
+test("Apiiro excludes risks without a repository and rejects another repository", async () => {
+  const result = await read([
+    { ...secret, entity: null },
+    { ...sast, id: "unsupported", issueTitle: undefined },
+    { ...sast, id: "severity", riskLevel: "AutoIgnored" },
+    { ...sast, id: "informational", riskLevel: "Informational" },
+    {
+      ...sast,
+      id: "line",
+      sourceCode: { filePath: "src/a.ts", lineNumber: 0 },
+    },
+  ]);
+  expect(result.excluded.map((row) => row.reason)).toEqual([
+    expect.stringMatching(/no repository/u),
+    expect.stringMatching(/Unsupported/u),
+  ]);
+  expect(
+    result.findings.map((row) => [
+      row.evidence.severity,
+      row.evidence.locations,
+    ]),
+  ).toEqual([
+    ["unknown", [{ path: "src/db/query.ts", line: 42 }]],
+    ["informational", [{ path: "src/db/query.ts", line: 42 }]],
+    ["high", [{ path: "src/a.ts", line: null }]],
+  ]);
+  const other = structuredClone(sast) as { entity: { details: Risk } };
+  other.entity.details["url"] = "https://github.com/example/other";
+  await expect(read([sast, other])).rejects.toThrow(/one repository/u);
+});
+
+test("the CLI imports Apiiro pages without exclusions and updates on replay", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson(examplePages);
+  const cli = createCliTest(main);
+  const args = [
+    "publish",
+    "findings",
+    fixture.file,
+    "--provider=apiiro",
+    "--to=local",
+    `--repository=${fixture.repository}`,
+    `--source-repository-url=${repositoryUrl}`,
+    `--source-key=${source.sourceKey}`,
+    "--dry-run",
+  ];
+  const dependencies = cliDependencies({ environment: fixture.environment });
+  expect(await cli.runCli(args, dependencies), cli.stderr.text()).toBe(0);
+  expect(cli.stderr.text()).toContain("Read: 4  Ready: 4  Excluded: 0");
+
+  await fixture.writeJson([sast, falsePositive, license]);
+  const json = createCliTest(main);
+  expect(
+    await json.runCli([...args, "--format=json"], dependencies),
+    json.stderr.text(),
+  ).toBe(0);
+  const preview = JSON.parse(json.stdout.text());
+  expect(preview.report.skipped).toEqual({
+    false_positives: 1,
+    license_risks: 1,
+    without_vulnerabilities: 0,
+  });
+  expect(preview.source).toEqual({
+    provider: "apiiro",
+    source_key: source.sourceKey,
+  });
+  const saved = await createAndReplayFinding(fixture, preview);
+  expect(saved.provider).toBe("apiiro");
+  await fixture.writeJson([{ ...sast, riskLevel: "Medium" }]);
+  expect((await updateStoredFinding(fixture, saved)).evidence.severity).toBe(
+    "medium",
+  );
+});
+
+test("Apiiro verifies the declared checkout for reports and normalized replay", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([sast]);
+  await expect(
+    fixture.prepare({ sourceRepositoryUrl: undefined }),
+  ).rejects.toThrow(/source-repository-url/u);
+  const { preview } = await fixture.prepare();
+  const wrongId = structuredClone(preview);
+  wrongId.findings[0]!.source_finding_id = "different-id";
+  await expect(fixture.prepareNormalized(wrongId)).rejects.toThrow(/identity/u);
+  const wrongRepository = structuredClone(preview);
+  wrongRepository.report!["repositoryUrl"] = "https://github.com/example/other";
+  await expect(fixture.prepareNormalized(wrongRepository)).rejects.toThrow(
+    /repository/u,
+  );
+  fixture.git(
+    "remote",
+    "set-url",
+    "origin",
+    "https://github.com/example/other",
+  );
+  await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
+  fixture.git("remote", "set-url", "origin", repositoryUrl);
+  await expect(
+    prepareNormalizedLocalImport(
+      preview,
+      { ...source, provider: "wiz", repository: fixture.repository },
+      { environment: fixture.environment },
+    ),
+  ).rejects.toThrow(/apiiro provider/u);
+});
+
+test("Cloud rejects native and relabeled Apiiro evidence before credentials or network access", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson([sast]);
+  const unexpected = mock(async () => {
+    throw new Error("Unexpected Cloud call");
+  });
+  const deps = {
+    environment: fixture.environment,
+    fetch: unexpected,
+    credentials: unexpected,
+  };
+  const options = { ...source, repository: fixture.repository };
+  const cloudOptions =
+    options as unknown as NormalizedExternalPublicationOptions;
+  await expect(
+    prepareExternalPublication(fixture.file, cloudOptions, deps),
+  ).rejects.toThrow(/local/u);
+  const { preview } = await fixture.prepare();
+  await expect(
+    prepareNormalizedExternalPublication(preview, cloudOptions, deps),
+  ).rejects.toThrow(/local/u);
+  await expect(
+    prepareNormalizedExternalPublication(
+      preview,
+      { ...options, provider: "wiz" },
+      deps,
+    ),
+  ).rejects.toThrow(/local/u);
+  expect(unexpected).not.toHaveBeenCalled();
+});

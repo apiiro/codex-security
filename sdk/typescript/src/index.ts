@@ -386,6 +386,7 @@ export {
 export { readTenableFindings } from "./tenable-findings.js";
 export { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 export { readTenzaiFindings } from "./tenzai-findings.js";
+export { readApiiroFindings } from "./apiiro-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,
