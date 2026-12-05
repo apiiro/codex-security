@@ -262,8 +262,19 @@ test("Apiiro imports SAST risks without an issue title", async () => {
     { ...sast, id: "missing", issueTitle: undefined },
     { ...sast, id: "null", issueTitle: null },
     { ...unnamed, id: "policy", issueTitle: " " },
+    {
+      ...sast,
+      id: "category-only",
+      issueTitle: undefined,
+      triageResult: undefined,
+    },
   ]);
-  expect(result.excluded).toEqual([]);
+  expect(result.excluded).toEqual([
+    expect.objectContaining({
+      source_finding_id: "category-only",
+      reason: expect.stringMatching(/Unsupported/u),
+    }),
+  ]);
   expect(result.findings.map((row) => row.evidence.title)).toEqual([
     sast["findingName"] as string,
     sast["findingName"] as string,

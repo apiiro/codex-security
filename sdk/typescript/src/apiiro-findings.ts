@@ -197,8 +197,10 @@ function riskEvidence(risk: Risk) {
       ? secretEvidence(risk)
       : risk["dependencyName"] !== undefined
         ? ossEvidence(risk, path)
-        : risk["issueTitle"] !== undefined ||
-            risk["riskCategory"] === "SAST findings"
+        : // Other risks share the SAST category; the triage result is SAST-only.
+          risk["issueTitle"] !== undefined ||
+            (risk["riskCategory"] === "SAST findings" &&
+              risk["triageResult"] !== undefined)
           ? sastEvidence(risk)
           : null;
   if (!category)
