@@ -112,8 +112,9 @@ exclusions:
 - AI-triaged false positives are left out and only counted in the JSON output;
   there is no option to include them.
 - OSS and secrets risks have no AI triage result.
-- One repository per file. A file with risks from another repository is
-  rejected.
+- One monitored repository per file. Apiiro keeps one repository key per
+  monitored branch, so a file with risks from another repository or another
+  repository key is rejected.
 - Locations have a file path and a start line only: no end line or columns.
   Apiiro reports no line for most OSS risks and for some secrets risks.
 - OSS findings have no package ecosystem. One finding covers every

@@ -55,6 +55,7 @@ test("Apiiro reads every page and leaves out AI false positives and license risk
   expect(result.report).toEqual({
     format: "apiiro-risks/v1",
     repositoryUrl,
+    repositoryKey: "example-project-main",
     skipped: {
       false_positives: 1,
       license_risks: 1,
@@ -254,6 +255,13 @@ test("Apiiro excludes risks without a repository and rejects another repository"
     { ...license, entity: other.entity },
   ])
     await expect(read([sast, skipped])).rejects.toThrow(/one repository/u);
+  const branch = structuredClone(sast) as { entity: { details: Risk } };
+  branch.entity.details["key"] = "example-project-release";
+  branch.entity.details["branchName"] = "release";
+  for (const risk of [branch, { ...branch, triageResult: "FalsePositive" }])
+    await expect(read([sast, { ...risk, id: "branch" }])).rejects.toThrow(
+      /one monitored repository/u,
+    );
 });
 
 test("Apiiro imports SAST risks without an issue title", async () => {
@@ -350,6 +358,17 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await expect(fixture.prepareNormalized(nativeRepository)).rejects.toThrow(
     /repository/u,
   );
+  for (const key of ["example-project-release", undefined]) {
+    const nativeKey = structuredClone(preview);
+    (
+      nativeKey.findings[0]!.evidence.source_data!["risk"] as {
+        entity: { details: Risk };
+      }
+    ).entity.details["key"] = key;
+    await expect(fixture.prepareNormalized(nativeKey)).rejects.toThrow(
+      /identity and repository/u,
+    );
+  }
   await fixture.writeJson([secret]);
   const secrets = (await fixture.prepare()).preview;
   await fixture.prepareNormalized(secrets);

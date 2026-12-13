@@ -261,13 +261,22 @@ export async function readApiiroFindings(
   const exported = reportRisks(await readScannerJson(path)).map((risk) =>
     record(risk, "Apiiro risk"),
   );
+  // Apiiro keeps one repository key per monitored branch of a clone URL.
+  const keys = new Set<string>();
   for (const risk of exported) {
-    const url = text(riskRepository(risk)?.["url"]);
-    if (url && repositoryUrlKey(url) !== repositoryUrlKey(repositoryUrl))
+    const repository = riskRepository(risk);
+    const url = text(repository?.["url"]);
+    const key = text(repository?.["key"]);
+    if (key) keys.add(key);
+    if (
+      (url && repositoryUrlKey(url) !== repositoryUrlKey(repositoryUrl)) ||
+      keys.size > 1
+    )
       throw new CodexSecurityError(
-        "Apiiro risks must belong to --source-repository-url. Export one repository per file with filters[RepositoryID].",
+        "Apiiro risks must belong to --source-repository-url and one monitored repository. Export one repository per file with filters[RepositoryID].",
       );
   }
+  const [repositoryKey = null] = keys;
   const risks = exported.filter((risk) => {
     const reason = skipReason(risk);
     if (reason) skipped[reason] += 1;
@@ -278,7 +287,14 @@ export async function readApiiroFindings(
     riskEvidence,
     (risk) => requiredText(risk["id"], "Apiiro risk ID"),
     "local",
-    { report: { format: apiiroReportFormat, repositoryUrl, skipped } },
+    {
+      report: {
+        format: apiiroReportFormat,
+        repositoryUrl,
+        repositoryKey,
+        skipped,
+      },
+    },
   );
 }
 
@@ -312,7 +328,9 @@ export function apiiroSourceRepository(
       data?.["format"] !== apiiroReportFormat ||
       risk["id"] !== source_finding_id ||
       !sameRepository(evidence.details?.repository?.url) ||
-      !sameRepository(riskRepository(risk)?.["url"])
+      !sameRepository(riskRepository(risk)?.["url"]) ||
+      (text(riskRepository(risk)?.["key"]) ?? null) !==
+        (input.report["repositoryKey"] ?? null)
     )
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",
