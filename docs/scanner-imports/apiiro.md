@@ -57,11 +57,11 @@ source key for later exports of that repository, and for its SAST, OSS and
 secrets files. A repeat import updates matching evidence; omitted risks remain
 stored. Duplicate risk IDs are excluded rather than choosing one row.
 
-| Apiiro risk | Finding kind | Mapped fields                                                                                                                                                          |
-| ----------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SAST        | `sast`       | `issueTitle` as the title, description, remediation, bare `CWE-n` weakness IDs and the AI triage result as the scanner verdict                                         |
-| OSS         | `advisory`   | Package name and version split from `dependencyName`, CVE and GHSA advisory IDs, CWE weakness IDs, nearest fixed versions and the manifest path                        |
-| Secrets     | `secret`     | Secret type, validity and the commit as the code revision. Secret previews and censored lines are removed from the stored evidence, including the retained risk record |
+| Apiiro risk | Finding kind | Mapped fields                                                                                                                                                                             |
+| ----------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SAST        | `sast`       | `issueTitle` as the title, description, remediation, bare `CWE-n` weakness IDs and the AI triage result as the scanner verdict                                                            |
+| OSS         | `advisory`   | Package name and version split from `dependencyName`, CVE and GHSA advisory IDs, CWE weakness IDs, nearest fixed versions and the manifest path                                           |
+| Secrets     | `secret`     | Secret type, validity and the commit as the code revision. Secret previews, censored lines and the secret digest are removed from the stored evidence, including the retained risk record |
 
 Every finding also keeps the risk level, repository URL and branch, file path
 and line, Apiiro risk link, risk status and policy name. The scanners that
@@ -88,13 +88,21 @@ start as `not_assessed`.
 
 The reader leaves these risks out of the import. They are not counted as `Read`
 or `Excluded` and do not change the exit status. The `--format json` output
-counts them under `report.skipped` as `false_positives`, `license_risks` and
-`without_vulnerabilities`:
+counts them under `report.skipped` as `false_positives`, `license_risks`,
+`malicious_packages` and `without_vulnerabilities`, and lists the IDs of the
+skipped false positives under `report.skippedFalsePositiveIds`:
 
 - SAST risks that Apiiro AI triage marked `FalsePositive`. Risks marked
   `TruePositive`, `NeedsManualReview` or `Skipped`, and risks with no triage
   result, are imported.
-- OSS license risks, and OSS risks without a vulnerability.
+- OSS license risks.
+- OSS risks without a vulnerability, such as malicious-package and
+  package-health risks. Malicious-package risks, which carry a malware list, are
+  counted as `malicious_packages`.
+
+A risk that was imported earlier and that Apiiro later marks `FalsePositive`
+stays stored with its earlier verdict, because a repeat import only updates the
+risks it reads. Use `report.skippedFalsePositiveIds` to find those findings.
 
 The preview lists these risks as `Excluded`, each with its reason. A saved
 import stores the remaining findings and exits with status 1 when the report has

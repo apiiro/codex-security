@@ -45,10 +45,14 @@ function riskRepository(risk: Risk) {
   return asRecord(asRecord(risk["entity"])?.["details"]);
 }
 
-/** Secret previews stay in Apiiro: retain the record without its censored lines. */
+/**
+ * Secret previews stay in Apiiro: retain the record without its censored lines
+ * and without the digest of the secret value.
+ */
 function retainedRisk(risk: Risk): Risk {
   const copy = structuredClone(risk);
   delete copy["previewLines"];
+  delete copy["secretDigest"];
   for (const field of ["appearances", "changeLog"])
     for (const entry of Array.isArray(copy[field]) ? copy[field] : [])
       if (isRecord(entry)) delete entry["censoredLines"];
@@ -58,15 +62,17 @@ function retainedRisk(risk: Risk): Risk {
 /**
  * AI-triaged false positives, OSS license risks and OSS risks without a
  * vulnerability are left out of the import instead of being reported as
- * exclusions. The report counts them by reason.
+ * exclusions. The report counts them by reason; malicious packages, which have
+ * a malware list and no vulnerability, are counted apart.
  */
 function skipReason(risk: Risk) {
   if (risk["dependencyName"] === undefined)
     return risk["triageResult"] === "FalsePositive" ? "false_positives" : null;
   if (risk["riskCategory"] === "OSS licenses") return "license_risks";
-  return Array.isArray(risk["vulnerabilities"]) &&
-    risk["vulnerabilities"].length
-    ? null
+  if (Array.isArray(risk["vulnerabilities"]) && risk["vulnerabilities"].length)
+    return null;
+  return Array.isArray(risk["malware"]) && risk["malware"].length
+    ? "malicious_packages"
     : "without_vulnerabilities";
 }
 
@@ -256,8 +262,11 @@ export async function readApiiroFindings(
   const skipped = {
     false_positives: 0,
     license_risks: 0,
+    malicious_packages: 0,
     without_vulnerabilities: 0,
   };
+  // A risk imported earlier keeps its stored verdict; the IDs let users find it.
+  const skippedFalsePositiveIds: string[] = [];
   const exported = reportRisks(await readScannerJson(path)).map((risk) =>
     record(risk, "Apiiro risk"),
   );
@@ -280,6 +289,8 @@ export async function readApiiroFindings(
   const risks = exported.filter((risk) => {
     const reason = skipReason(risk);
     if (reason) skipped[reason] += 1;
+    const id = text(risk["id"]);
+    if (reason === "false_positives" && id) skippedFalsePositiveIds.push(id);
     return !reason;
   });
   return normalizeRecords(
@@ -293,6 +304,7 @@ export async function readApiiroFindings(
         repositoryUrl,
         repositoryKey,
         skipped,
+        skippedFalsePositiveIds,
       },
     },
   );
@@ -337,7 +349,7 @@ export function apiiroSourceRepository(
       );
     if (JSON.stringify(retainedRisk(risk)) !== JSON.stringify(risk))
       throw new CodexSecurityError(
-        "Apiiro findings must not retain secret previews or censored lines.",
+        "Apiiro findings must not retain secret previews, censored lines or digests.",
       );
   }
   return { url };

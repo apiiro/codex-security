@@ -255,6 +255,7 @@
         "fileType": "Configuration",
         "validity": "Valid",
         "previewLines": ["api_key = \"****\""],
+        "secretDigest": "synthetic-secret-digest",
         "commitSha": "0123456789abcdef0123456789abcdef01234567",
         "appearances": [
           {

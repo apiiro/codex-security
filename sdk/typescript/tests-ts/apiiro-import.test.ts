@@ -59,8 +59,10 @@ test("Apiiro reads every page and leaves out AI false positives and license risk
     skipped: {
       false_positives: 1,
       license_risks: 1,
+      malicious_packages: 0,
       without_vulnerabilities: 0,
     },
+    skippedFalsePositiveIds: [falsePositive["id"] as string],
   });
 });
 
@@ -146,6 +148,12 @@ test("Apiiro splits OSS identifiers and the dependency name and version", async 
     { ...oss, id: "maven", dependencyName: "org.example:library: 2.0.0" },
     { ...oss, id: "unversioned", dependencyName: "example-parser" },
     { ...oss, id: "empty", vulnerabilities: [] },
+    {
+      ...oss,
+      id: "malicious",
+      vulnerabilities: [],
+      malware: [{ id: "MAL-2026-0001" }],
+    },
     { ...oss, id: "licensed", riskCategory: "OSS licenses" },
   ]);
   const [many, single, maven, unversioned] = result.findings.map(
@@ -190,6 +198,7 @@ test("Apiiro splits OSS identifiers and the dependency name and version", async 
   expect(result.report!["skipped"]).toEqual({
     false_positives: 0,
     license_risks: 1,
+    malicious_packages: 1,
     without_vulnerabilities: 1,
   });
 });
@@ -212,7 +221,14 @@ test("Apiiro imports secrets without their previews", async () => {
     },
   });
   const stored = JSON.stringify(findings);
-  for (const preview of ["previewLines", "censoredLines", "****"])
+  expect(secret["secretDigest"]).toBeString();
+  for (const preview of [
+    "previewLines",
+    "censoredLines",
+    "****",
+    "secretDigest",
+    secret["secretDigest"] as string,
+  ])
     expect(stored).not.toContain(preview);
 });
 
@@ -320,8 +336,10 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   expect(preview.report.skipped).toEqual({
     false_positives: 1,
     license_risks: 1,
+    malicious_packages: 0,
     without_vulnerabilities: 0,
   });
+  expect(preview.report.skippedFalsePositiveIds).toEqual([falsePositive["id"]]);
   expect(preview.source).toEqual({
     provider: "apiiro",
     source_key: source.sourceKey,
@@ -374,6 +392,7 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await fixture.prepareNormalized(secrets);
   for (const previews of [
     { previewLines: ["synthetic preview"] },
+    { secretDigest: "synthetic-secret-digest" },
     { appearances: [{ censoredLines: ["synthetic preview"] }] },
     { changeLog: [{ censoredLines: ["synthetic preview"] }] },
   ]) {
