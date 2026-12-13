@@ -4,6 +4,9 @@ Each scanner release publishes two images to `ghcr.io/openai/codex-security`
 from the same verified npm tarball and runtime dependency lock. Both run the
 scanner CLI and use the runner's local SQLite database for saved-scan deduplication.
 
+The Debian image includes npm and npx for custom workflows. The scanner runs
+with its bundled Codex CLI.
+
 | Tag                                       | Image                             | Platforms             |
 | ----------------------------------------- | --------------------------------- | --------------------- |
 | `X.Y.Z`, `sha-<scanner-commit>`, `latest` | Debian                            | Linux amd64 and arm64 |
@@ -91,8 +94,7 @@ unattended runs too.
 Git authentication uses `GH_TOKEN`/`GITHUB_TOKEN` and optional
 `CODEX_SECURITY_GIT_HOST` settings. Pass only the credentials the runner needs.
 Use a version or digest in `CODEX_SECURITY_IMAGE` for repeatable deployments.
-To test an unreleased checkout, build the same scanner target locally instead
-of pulling. First prepare the [universal native payload](../plugins/codex-security/native/README.md#package-inputs):
+To test an unreleased checkout, build the scanner target locally.
 
 ```bash
 docker build --target scanner -t codex-security:local .
@@ -174,9 +176,7 @@ the runner example.
 
 ## GHCR administrator setup
 
-Before bootstrapping a package with a source build, prepare the
-[universal native payload](../plugins/codex-security/native/README.md#package-inputs).
-An organization administrator can then configure GHCR for the first release.
+An organization administrator can configure GHCR for the first release.
 
 1. Allow organization package creation and, if the package is missing, bootstrap
    it with a reviewed image and a non-release tag:

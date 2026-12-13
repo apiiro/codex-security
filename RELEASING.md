@@ -75,10 +75,12 @@ in place.
 
 The production dependency audit is a blocking step in CI package builds and npm
 release validation. `pnpm --dir sdk/typescript run audit:prod` checks the locked
-production graph at the existing high-severity threshold. High or critical
-advisories and audit service failures stop publication. Resolve dependency
-advisories with dependency and lockfile updates; retry service failures once
-the audit service is available.
+production graph. During release validation, npm can resolve different transitive
+versions when it installs the tarball in a fresh consumer project. The smoke test
+audits that project's generated lockfile before loading the SDK or CLI. High or
+critical advisories and audit service failures stop publication. Resolve
+advisories with dependency and lockfile updates. Retry service failures once the
+audit service is available.
 
 ## Version policy before 1.0
 
@@ -296,11 +298,7 @@ for that exact commit:
 
 1. `node-release-cut` verifies that the version increased, checks the reviewed
    summary, and creates the exact `npm-vX.Y.Z` tag.
-2. For a new npm version, `node-release` calls
-   `sign-darwin-release.yml` on protected `main`. That workflow verifies
-   the tag points to a commit in `main`'s history and runs the native build
-   at that commit. It signs the arm64 and x64 addons selected by their
-   platform build IDs after checking their SHA-256 digests.
+2. For a new npm version, `node-release` packs the SDK and plugin from the tagged source.
    An arm64 macOS runner extracts the packed npm archive and prepares a
    diff inventory with a released desktop Node that enforces library validation.
    Three TypeScript test shards and the MCP tests also run before publication.
@@ -328,27 +326,7 @@ for that exact commit:
    distribution commit SHA. It is never marked Latest. A final status job
    reports publication, installation smoke, Action, and container results.
 
-Before the first signed release, restrict the `codesigning` GitHub environment
-to `npm-v*` tags and configure its secrets for both steps:
-
-- **Download tools.** The `AKV_CODESIGN_*` inputs in `sign-darwin-release.yml` select
-  a blob-reader identity and pin the downloads of `rcodesign` and a PKCS#11
-  provider that supports Signer Service. The identity needs read access to
-  those blobs only.
-- **Sign addons.** Authorize the tagged release workflow's GitHub OIDC
-  identity in Signer Service to read the public key and sign with the
-  Developer ID Application key for the desktop runtime's Apple Developer team.
-  For both tag pushes and manual dispatches on release tags, require the
-  tagged `node-release.yml` caller and the exact OIDC claim
-  `job_workflow_ref: openai/codex-security/.github/workflows/sign-darwin-release.yml@refs/heads/main`.
-  Land the reusable workflow on `main` before enabling this authorization.
-  Set `SIGNER_SERVICE_ENDPOINT`, `SIGNER_SERVICE_PURPOSE`, and
-  `SIGNER_SERVICE_KEY_ID` for that key. Set `SIGNING_CERTIFICATE_PEM` to the
-  matching public leaf certificate in PEM format.
-
-The first tag to use this policy must include the updated caller. If an
-unpublished tag still uses inline signing, cut a new version tag from a
-commit containing the updated caller. Recovery of an already published
+Recovery of an already published
 version uses the original npm archive.
 
 The Action tag points to a generated distribution commit whose parent is the
@@ -413,7 +391,7 @@ For new scanner releases, `node-github-release` publishes the matching Action
 before starting the Debian and Wolfi builders. The Action distribution records
 the runtime dependency lock used by both images with the verified npm tarball.
 Debian (amd64 and arm64) and Wolfi (amd64) use the tagged release recipes.
-After the native builds pass, the coordinator publishes the tested images
+After the image builds pass, the coordinator publishes the tested images
 under the release approval and verifies both public version tags.
 
 To recover a missing image, dispatch `node-github-release` on `main` with the
@@ -505,18 +483,21 @@ Do not retarget a release tag or publish a second package under the same
 version. The workflows are designed to recover from partial publication while
 keeping the original tag and package identity.
 
-When the package is already published, `node-release` requests **npm** approval
-for **Verify existing npm release**. This job verifies the original archive
-and its signed provenance. Container publication uses the approval from the
-run attempt that signed the package. If that attempt has no record of a
-combined approval, the coordinator requests **container** approval before
+`node-release` can recover only the highest stable version published on npm.
+A newer stable version stops recovery before approval. On eligible retries,
+**Verify existing npm release** requests **npm** approval to check the
+original archive and its signed provenance.
+
+Container publication reuses the signing attempt’s combined approval.
+If none was recorded, the coordinator requests **container** approval before
 publishing missing images.
 
-To retry GitHub publication, run `node-github-release` from `main` with the
-existing `npm-vX.Y.Z` tag. Supply the successful `node-release` run ID when
-automatic lookup is not enough. The workflow verifies the npm artifact and
-provenance again before it creates or updates the release, repeats the
-exact-version installation checks, and completes applicable Action publication.
+To retry GitHub publication or backfill an older release, run
+`node-github-release` from `main` with the existing `npm-vX.Y.Z` tag.
+If automatic lookup fails, pass the successful `node-release` run ID for that
+tag as `run_id`. The workflow rechecks the npm artifact and provenance before
+creating or updating the release, repeats exact-version installation checks
+and completes applicable Action publication.
 If `action-vX.Y.Z` already exists, recovery checks its package manifests and
 lockfiles against the reviewed source and CLI release identity before installing
 dependencies or running package scripts. It then reuses that distribution commit.
@@ -532,8 +513,12 @@ package or GitHub Release visible while later checks or Action publication
 remain incomplete; use the final workflow status to identify the remaining work.
 
 To repair categories on an existing release, correct the merged pull request's
-title or release label first, then rerun `node-github-release` for the tag. For
-a release that predates `.github/release-notes.md`, start the existing release
+title as needed and update its release labels directly. Automatic categorization
+uses title checks started while the PR was open. For a title changed from
+`test:` to `fix:` after merge, remove `skip-release-notes` and apply `bug` to
+include the PR under Fixes. Then rerun `node-github-release` for the tag.
+
+For a release that predates `.github/release-notes.md`, start the existing release
 body with this marker block. Keep a blank line between the end marker and the
 generated notes:
 

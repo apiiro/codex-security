@@ -194,7 +194,6 @@ const scanManifest = z.looseObject({
       warnings: textList.optional(),
       startedAt: timestamp,
       completedAt: timestamp,
-      sealedAt: timestamp,
       target,
       scope: z.looseObject({
         includePaths: strings,
@@ -212,7 +211,12 @@ const scanManifest = z.looseObject({
         .optional(),
       coverageRef: z.literal("coverage.json").optional(),
       mode: scanMode.optional(),
-      review: z.looseObject({ excludedPaths: strings }).optional(),
+      review: z
+        .looseObject({
+          excludedPaths: strings,
+          deferredCount: z.number().int().nonnegative().optional(),
+        })
+        .optional(),
       reviewState: z.record(z.string(), z.unknown()).optional(),
       findingsRef: z.literal("findings.json"),
       artifacts: z

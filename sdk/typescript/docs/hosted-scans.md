@@ -1,8 +1,8 @@
 # Hosted Standard scans (protocol v2)
 
 `codex-security scan --host` runs one scan using newline-delimited JSON-RPC on
-stdin/stdout. Use the flag alone. It performs no login, update check, local
-inference, or model fallback.
+stdin/stdout. The only optional flag is `--diff REF`. Hosted scans perform no
+login, update check, local inference, or model fallback.
 
 For hosted patch generation and verification, use the separate
 [hosted remediation API](hosted-remediation.md).
@@ -40,7 +40,10 @@ const result = await runHostedScan(
     version: 2,
     repository: "/workspace/repository",
     revision: "0123456789012345678901234567890123456789",
-    scope: { paths: ["services/api", "services/web"] },
+    scope: {
+      paths: ["services/api", "services/web"],
+      excludePaths: ["services/api/generated"],
+    },
     outputDirectory: "/scan/output",
     stateDirectory: "/scan/state",
     model: "gpt-5.6-sol",
@@ -62,7 +65,7 @@ const result = await runHostedScan(
 // These host methods are application code, outside the CLI.
 await host.persistReceipt(result);
 if (result.status === "completed") {
-  // Check the frozen identity/scope and artifact paths, hashes, sizes and seals.
+  // Verify identity, scope and sealed files. Check generated reports separately.
   await host.verifyAndAcceptArtifacts(result);
 } else if (result.status === "acceptance_unknown") {
   // Look up the existing attempt/session; do not call runHostedScan again.
@@ -73,9 +76,10 @@ if (result.status === "completed") {
 ```
 
 The function creates and closes its scan client internally, reusing the ordinary
-Standard scan lifecycle. Omit `scope` for the entire repository, or pass literal
-repository-relative folders/files. Model settings come from the frozen input;
-local profiles and other local scan options are not accepted.
+Standard scan lifecycle. By default it scans the entire repository. Use `scope`
+for literal repository-relative folders/files or `baseRevision` for a committed
+diff. Model settings come from the frozen input. Local profiles and other local
+scan options are not accepted.
 
 To supply grading rules, pass `severityRubric` with the Markdown text in
 `markdown`, a positive integer `revision`, and the lowercase `sha256` digest of
@@ -101,11 +105,11 @@ Preparation errors throw before execution. Execution and finalization return a
 `HostedScanResult` receipt with status `completed`, `failed`,
 `canceled`, or `acceptance_unknown`. The receipt retains the executor's outcome, session
 identity, usage, message and structured error even if artifact finalization
-fails. Only validated artifacts receive hashes and sizes. Repeated invocations
-are separate scans; the host decides whether a new invocation is allowed.
+fails. See [artifact verification](#artifact-verification) before accepting files.
+The host decides whether to allow another invocation. Each starts a new scan.
 
 Temporary runtime cleanup failures preserve the terminal receipt, including
-its execution outcome, session identity, usage, and validated artifacts. They
+its execution outcome, session identity, usage, and artifact receipts. They
 are reported separately through `onEvent` as a failed message activity with
 ID `runtime.cleanup` (a `scan.progress` notification over JSON-RPC). A cleanup
 failure does not change the scan status or require another execution attempt.
@@ -121,7 +125,10 @@ parameters below. IDs are strings or safe integers from -9007199254740991 throug
   "version": 2,
   "repository": "/workspace/repository",
   "revision": "0123456789012345678901234567890123456789",
-  "scope": { "paths": ["services/api", "services/web"] },
+  "scope": {
+    "paths": ["services/api", "services/web"],
+    "excludePaths": ["services/api/generated"]
+  },
   "outputDirectory": "/scan/output",
   "stateDirectory": "/scan/state",
   "model": "gpt-5.6-sol",
@@ -134,7 +141,16 @@ parameters below. IDs are strings or safe integers from -9007199254740991 throug
 }
 ```
 
-Omit `scope` to scan the entire repository, matching the local CLI default.
+For a committed diff, set `baseRevision` to the full base commit ID or run
+`cs scan --diff origin/main --host`. The CLI resolves the ref in `repository`.
+If both are supplied, they must identify the same commit. The checkout must be
+clean and nonsparse at `revision`, the diff head. Both commits must be available
+to the executor. Omit `scope` or use `{"paths":["."]}`. Exclusions are available
+for repository scans. After preparation, `execution.run` and the terminal
+receipt include the resolved `baseRevision`.
+The CLI verifies both commits in the sealed diff.
+
+Without a diff, omit `scope` to scan the entire repository.
 `{"paths":["."]}` also means the repository. An explicit empty list is invalid;
 root cannot be mixed with narrower paths. Each entry is one literal filename or
 directory: `app/[slug]/page.tsx` and `reports/a,b.ts` are not patterns or lists.
@@ -146,11 +162,22 @@ changing filename characters. Preparation also checks the existing output
 contract: scope paths must be valid UTF-8 and cannot contain control characters,
 backslashes, or start with a drive prefix such as `C:`. Incompatible filenames
 fail before executor dispatch, including on POSIX where those files may exist.
-Every selected path must exist and remain inside
+
+An optional `scope.excludePaths` array skips literal repository-relative files or
+folders and their descendants. It defaults to no exclusions; exclusions take
+precedence over inclusions and may name paths absent at the selected revision.
+The CLI normalizes and deduplicates them, passes them to the executor, and
+checks the completed manifest against the requested exclusions. Excluded files
+remain readable as context, but findings located only in excluded paths are
+removed. Hosts must support the added scope field before requesting exclusions;
+requests without exclusions retain the previous scope shape.
+
+Every included path must exist and remain inside
 the repository at the frozen revision before any execution request. Missing paths fail the whole
-request; the CLI never skips them or broadens the scope. Canonical path aliases
-are rejected with an actionable correction. Diff, Deep, resume, mock, local
-workflow and post-scan execution are unsupported in this hosted Standard API.
+request. Paths available only in the working tree are rejected. A detected
+checkout change fails the receipt even when HEAD stayed the same. Canonical path aliases
+are rejected with an actionable correction. Working-tree diffs, Deep, resume,
+mock, local workflow and post-scan execution are unsupported in this API.
 
 The CLI verifies HEAD before path existence, registers the scan with its bundled
 workbench, and sends one `execution.run` request. Its JSON-RPC ID equals the
@@ -171,7 +198,7 @@ the same state. This includes:
 - The whole `stateDirectory`, including the registered workbench database,
   journals, and scan inputs; a live database file alone is not a consistent copy.
 - `outputDirectory`, where the executor records its draft and the CLI later
-  writes the validated manifest, findings and report.
+  writes the validated manifest and findings. It also generates the report.
 - The temporary files named by `CODEX_SECURITY_CONFIG_PATH` and, for path scans,
   `CODEX_SECURITY_TARGET_PATHS_FILE` in `runtime.environment`. These are required
   by preflight and scope binding, even though they can live outside the state
@@ -198,6 +225,19 @@ replace an earlier output file, so the executor needs permission to remove it.
 State transfers include private inventories named
 `<scope-input-filename>.scoped-<24 lowercase hex digits>.jsonl`. Hosts can
 remove the request's private inventories after execution finishes.
+
+For repository and path scans, start a dedicated MCP server for the executor
+with the supplied runtime environment. Send the executor's Codex thread ID in
+MCP request metadata (`_meta["openai/threadId"]`). The first draft call binds
+that thread to the running scan if the host has not already bound one. Only
+expose this server to the intended executor. Other threads cannot take over
+the scan. The session ID returned after execution can differ from the thread ID.
+
+Before using the bundled diff review tools, the host must bind `scanId` to
+the executor's thread. Run
+`scripts/workbench_db.py set-scan-thread --scan-id ID --thread-id THREAD`
+from `pluginRoot` with the supplied Python interpreter and environment. Send
+the same thread ID in MCP request metadata (`_meta["openai/threadId"]`).
 
 Run the plugin stdio server from
 `pluginRoot/scripts/launch_codex_security_mcp --stdio` with the supplied
@@ -269,8 +309,9 @@ invalid hints produce per-finding owner errors. Neither invalid hints nor report
 failures invalidate sealed findings. A completed receipt includes the artifact
 when available, or `ownerSuggestionsError` if finalization fails.
 
-Read the owner report from the completed receipt. Finalization uses
-`suggestOwnersFromScan` and can run after the scan reaches `maxCostUsd`.
+Read the owner report at the path in the receipt. Validate its JSON and
+revision before use. Finalization uses `suggestOwnersFromScan` and can run
+after the scan reaches `maxCostUsd`.
 
 The standalone `suggestOwners` API and `suggest-owners` command can call a
 model under their own budget. Both paths use the same CODEOWNERS rules, Git
@@ -292,7 +333,8 @@ After dispatch the CLI aborts its executor signal, emits
 before returning a canceled result. For a registered scan, the durable lifecycle
 and final scan receipt record cancellation even if the executor reports failure.
 The `execution` field retains that failure, its diagnostics, and any usage.
-A caller deadline expiring after registration records a failed scan, including
+A caller deadline during checkout verification returns a failed result without
+registering a scan. After registration it records a failed scan, including
 when the executor acknowledges the deadline with a canceled execution.
 If the executor reports `acceptance_unknown`, the local scan records `failed`
 and the host receives `acceptance_unknown` for reconciliation.
@@ -311,12 +353,23 @@ must not be presented as missing paths.
 The terminal run result includes `version: 2`, `status`, frozen
 identity/revision/normalized scope, output directory, scan ID when registered,
 plugin version when known, `provenance` (CLI/plugin/build identity), optional `execution`,
-and `artifacts`. Each artifact is `{path, sha256, bytes}` over its exact bytes.
-Receipts cover canonical outputs, sealed supplemental files, and preserved
-source files bound by the manifest. Coverage limitations remain diagnostics in
-completed scans; required-output failures return `failed`, and unvalidated files
-never receive artifact receipts. `acceptance_unknown`, failed
-and canceled results are not accepted completed scans.
+and `artifacts`. Coverage limitations remain diagnostics in completed scans.
+Required-output failures return `failed`.
 
-The host verifies receipt paths, hashes, sizes, scope, revision and seals before
-accepting output.
+### Artifact verification
+
+Accept files only from a `completed` result. Keep the output directory private
+to the attempt. Prevent other writes from the start of finalization through
+verification. Each `{path, sha256, bytes}` entry describes the bytes the CLI
+read during finalization.
+
+- The CLI checks the manifest and sealed files against their validation digests.
+  A mismatch fails finalization.
+- A checkpoint receipt hashes the file bytes. Its `scan.preservedSources`
+  digest can differ when it covers a canonical serialization of the JSON.
+- A hash alone cannot verify the original content of a generated report.
+  Ingest sealed findings and verify `report.md` and `owner-suggestions.json`
+  separately if you use them.
+
+Verify the scope, revision and seals. Resolve each path inside the output
+directory and compare the size and SHA-256 of your copy with the receipt.
