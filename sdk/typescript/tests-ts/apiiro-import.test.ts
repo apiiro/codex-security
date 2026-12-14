@@ -237,6 +237,11 @@ test("Apiiro excludes risks without a repository and rejects another repository"
     { ...secret, entity: null },
     {
       ...sast,
+      id: "keyless",
+      entity: { details: { url: repositoryUrl, branchName: "main" } },
+    },
+    {
+      ...sast,
       id: "unsupported",
       issueTitle: undefined,
       riskCategory: "Infrastructure",
@@ -250,7 +255,8 @@ test("Apiiro excludes risks without a repository and rejects another repository"
     },
   ]);
   expect(result.excluded.map((row) => row.reason)).toEqual([
-    expect.stringMatching(/no repository/u),
+    expect.stringMatching(/no repository URL/u),
+    expect.stringMatching(/no repository key/u),
     expect.stringMatching(/Unsupported/u),
   ]);
   expect(
@@ -405,6 +411,17 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
       /identity and repository/u,
     );
   }
+  // A source without a monitored repository key is not bound to a branch.
+  const keyless = structuredClone(preview);
+  keyless.report!["repositoryKey"] = null;
+  (
+    keyless.findings[0]!.evidence.source_data!["risk"] as {
+      entity: { details: Risk };
+    }
+  ).entity.details["key"] = undefined;
+  await expect(fixture.prepareNormalized(keyless)).rejects.toThrow(
+    /identity and repository/u,
+  );
   await fixture.writeJson([secret]);
   const secrets = (await fixture.prepare()).preview;
   await fixture.prepareNormalized(secrets);

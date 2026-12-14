@@ -112,7 +112,7 @@ The preview lists these risks as `Excluded`, each with its reason. A saved
 import stores the remaining findings and exits with status 1 when the report has
 exclusions:
 
-- Risks without a repository URL.
+- Risks without a repository URL or a repository key.
 - Risks that are not SAST, OSS or secrets risks.
 - Risks with a duplicate ID.
 

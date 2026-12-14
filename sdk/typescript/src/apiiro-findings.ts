@@ -192,6 +192,9 @@ function riskEvidence(risk: Risk) {
   const repository = riskRepository(risk);
   const repositoryUrl = text(repository?.["url"]);
   if (!repositoryUrl) throw new Error("Apiiro risk has no repository URL.");
+  // The key names the monitored branch that the source key is bound to.
+  if (!text(repository?.["key"]))
+    throw new Error("Apiiro risk has no repository key.");
   const sourceCode = asRecord(risk["sourceCode"]);
   // Third-party scanner paths can start with a slash and still be repository-relative.
   const path = relativePath(
@@ -353,8 +356,8 @@ export function apiiroSourceRepository(
       risk["id"] !== source_finding_id ||
       !sameRepository(evidence.details?.repository?.url) ||
       !sameRepository(riskRepository(risk)?.["url"]) ||
-      (text(riskRepository(risk)?.["key"]) ?? null) !==
-        (input.report["repositoryKey"] ?? null)
+      !repositoryKey ||
+      text(riskRepository(risk)?.["key"]) !== repositoryKey
     )
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",
