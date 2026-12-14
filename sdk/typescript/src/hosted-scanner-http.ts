@@ -1,8 +1,9 @@
-import { waitForRetry } from "./deduplication/retry.js";
+import { retryAfterDateDelay, waitForRetry } from "./deduplication/retry.js";
 import { canonicalNumber } from "./external-import-contract.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import { normalizeHostedGitRepositoryUrl } from "./hosted-git-repository.js";
-import { isRecord } from "./record.js";
+import { sortedJsonMembers } from "./record.js";
+import { record } from "./scanner-import.js";
 import { declaredScannerRepositoryUrl } from "./scanner-repository-url.js";
 
 export interface HostedScannerHttpOptions {
@@ -12,7 +13,7 @@ export interface HostedScannerHttpOptions {
 }
 
 // Our minimum Node runtime provides source-aware JSON parsing. Our SDK targets ES2022 types.
-const wireJson = JSON as JSON & {
+export const wireJson = JSON as JSON & {
   rawJSON(source: string): { rawJSON: string };
   isRawJSON(value: unknown): value is { rawJSON: string };
 };
@@ -20,31 +21,37 @@ export function hostedNumberToken(value: unknown): string | undefined {
   return wireJson.isRawJSON(value) ? value.rawJSON : undefined;
 }
 
-/** Store native evidence by exact numeric value, independently of its wire spelling. */
-export function stringifyHostedEvidence(value: unknown): string {
-  return JSON.stringify(value, (_key, field: unknown) =>
-    wireJson.isRawJSON(field)
-      ? wireJson.rawJSON(canonicalNumber(field.rawJSON))
-      : field,
-  );
+// Raw JSON numbers are represented as JavaScript objects during lossless parsing.
+export function hostedResponseRecord(value: unknown, label: string) {
+  return record(hostedNumberToken(value) ?? value, label);
 }
 
 /** Keep vendor numeric IDs and evidence exact when a response is saved as JSON. */
 export function parseHostedScannerJson(source: string): unknown {
   return JSON.parse(
     source,
-    (_key: string, value: unknown, context?: { source?: string }) => {
-      if (typeof value === "number") return wireJson.rawJSON(context!.source!);
-      // Identical vendor evidence can arrive with a different member order on replay.
-      return isRecord(value)
-        ? Object.fromEntries(
-            Object.keys(value)
-              .sort()
-              .map((key) => [key, value[key]]),
-          )
-        : value;
-    },
+    (_key: string, value: unknown, context?: { source?: string }) =>
+      typeof value === "number" ? wireJson.rawJSON(context!.source!) : value,
   );
+}
+
+/** Order members on capture so replay ignores differences in vendor member order. */
+export function stringifyHostedResponse(
+  value: unknown,
+  formatNumber?: (token: string) => string,
+): string {
+  return JSON.stringify(value, (_key, field: unknown) => {
+    if (wireJson.isRawJSON(field))
+      return formatNumber
+        ? wireJson.rawJSON(formatNumber(field.rawJSON))
+        : field;
+    return sortedJsonMembers(field);
+  });
+}
+
+/** Store native evidence by exact numeric value, independently of its wire spelling. */
+export function stringifyHostedEvidence(value: unknown): string {
+  return stringifyHostedResponse(value, canonicalNumber);
 }
 
 export function hostedRepositoryUrl(value: unknown, label: string): string {
@@ -120,53 +127,13 @@ export function hostedScannerToken(
   return token;
 }
 
-function httpDate(hint: string, now: number): number {
-  const normalized = hint.replace("23:59:60", "23:59:59");
-  const leapSecond = normalized === hint ? 0 : 1000;
-  let canonical = normalized;
-  const asctime =
-    /^(\w{3}) (\w{3}) ( \d|\d{2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/u.exec(
-      normalized,
-    );
-  const rfc850 =
-    /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(\w{3})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/u.exec(
-      normalized,
-    );
-  if (asctime) {
-    const [, weekday, month, day, time, year] = asctime;
-    canonical = `${weekday}, ${day!.replace(" ", "0")} ${month} ${year} ${time} GMT`;
-  } else if (rfc850) {
-    const [, weekday, day, month, year, time] = rfc850;
-    const cutoff = new Date(now);
-    cutoff.setUTCFullYear(cutoff.getUTCFullYear() + 50);
-    const century = Math.floor(cutoff.getUTCFullYear() / 100) * 100;
-    const dateIn = (century: number) =>
-      `${weekday!.slice(0, 3)}, ${day} ${month} ${century + Number(year)} ${time} GMT`;
-    canonical = dateIn(century);
-    if (Date.parse(canonical) + leapSecond > cutoff.getTime())
-      canonical = dateIn(century - 100);
-  }
-  const date = new Date(canonical);
-  if (leapSecond && new Date(date.getTime() + leapSecond).getUTCDate() !== 1)
-    return NaN;
-  return canonical.length === 29 && date.toUTCString() === canonical
-    ? date.getTime() + leapSecond
-    : NaN;
-}
-
 function retryAfterMs(response: Response): number | undefined {
   if (response.status !== 429) return;
   const hint = response.headers.get("retry-after");
   if (!hint) return;
-  let delay: number;
-  if (/^\d+$/u.test(hint)) {
-    delay = Number(hint) * 1000;
-  } else {
-    const now = Date.now();
-    const serverDate = httpDate(response.headers.get("date") ?? "", now);
-    const reference = Number.isNaN(serverDate) ? now : serverDate;
-    delay = Math.max(0, httpDate(hint, reference) - reference);
-  }
+  const delay = /^\d+$/u.test(hint)
+    ? Number(hint) * 1000
+    : retryAfterDateDelay(hint, response.headers.get("date"));
   return delay <= 10_000 ? delay : undefined;
 }
 

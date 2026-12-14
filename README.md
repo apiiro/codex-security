@@ -5,6 +5,7 @@ Use its security workflows in Codex, or automate them with the
 `@openai/codex-security` CLI and TypeScript SDK.
 
 - **In Codex:** [choose a security workflow](docs/agent-workflows.md).
+- [Try the experimental container optimization skill](plugins/codex-security/skills/README.md#optimizing-a-container-image).
 - **In a terminal:** [install the CLI and scan your repository](#quick-start).
 - **In automation:** use the [TypeScript SDK](#typescript-sdk) or
   [GitHub Action](#github-actions).
@@ -89,6 +90,7 @@ for timing semantics and Deep Scan limits.
 
 Use `cs --help` to browse commands, or `cs scan --help`
 for scan options, cost limits, and patching after a scan.
+You can [choose a separate model for patching](sdk/typescript/docs/cli.md#choose-a-patch-model).
 
 For an application spread across repositories, see
 [review one system across repositories](sdk/typescript/docs/cli.md#review-one-system-across-repositories).
@@ -99,10 +101,9 @@ Scans use existing root and component `SECURITY.md` guidance. To write or
 revise it, see [Generate SECURITY.md](#generate-securitymd).
 
 Some cybersecurity requests and protected findings require
-[Trusted Access for Cyber](https://chatgpt.com/cyber). For accounts with Daybreak
-access, see [Daybreak opt-in](sdk/typescript/docs/cli.md#daybreak-opt-in) for the
-Codex toggle and [Cyber access programs](sdk/typescript/docs/cli.md#select-a-cyber-access-program)
-to select a program explicitly.
+[Trusted Access for Cyber](https://chatgpt.com/cyber). With bundled Codex, OpenAI
+scans request Daybreak Blue when the selected model advertises it for your
+credentials. See [Cyber access programs](sdk/typescript/docs/cli.md#select-a-cyber-access-program).
 
 ## TypeScript SDK
 
@@ -219,11 +220,11 @@ scan artifacts remain available.
 
 ## Other providers
 
-Scans support OpenAI, Amazon Bedrock, OpenRouter, Fireworks AI, and Cheaper Inference. Bedrock uses
-AWS credentials and does not require a separate OpenAI login. See
+Scans support OpenAI, Amazon Bedrock, OpenRouter, and Fireworks AI. Bedrock uses AWS
+credentials and does not require a separate OpenAI login. See
 [Bedrock setup](docs/bedrock.md) for AWS profiles, regions, and model access.
 
-For OpenRouter, Fireworks AI, and Cheaper Inference, set the provider's API key and choose a supported
+For OpenRouter and Fireworks AI, set the provider's API key and choose a supported
 model. See [provider configuration](sdk/typescript/docs/cli.md#native-command-authentication-and-other-providers)
 for examples.
 
@@ -232,6 +233,7 @@ for examples.
 - [Online documentation](https://learn.chatgpt.com/docs/security/cli)
 - [Agent workflows and recovery](docs/agent-workflows.md)
 - [CLI reference](sdk/typescript/docs/cli.md)
+- [Dependency exploitability](sdk/typescript/docs/dependency-exploitability.md)
 - [Imported finding identity and evidence](docs/scanner-imports/schema-guide.md)
 - [Project configuration](docs/project-configuration.md)
 - [Validation providers](docs/validation-providers.md)

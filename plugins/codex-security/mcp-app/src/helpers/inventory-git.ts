@@ -32,8 +32,6 @@ import {
 } from "node:path";
 import { createRequire } from "node:module";
 import { constants, release, tmpdir } from "node:os";
-import { spawnWindowsProcess } from "../../../native/windows-process.mjs";
-import { nativeTarget } from "../../../native/platform.mjs";
 import {
   decodePosixBytes,
   encodePosixPath,
@@ -55,7 +53,7 @@ import {
   walk,
   windows,
 } from "./inventory-paths";
-import { createSourceSampler } from "./source-preview";
+import { createSourceSampler, renderTextPreview } from "./source-preview";
 
 interface ToolResult {
   status: number | null;
@@ -83,7 +81,7 @@ const repositoryEnvironment = [
 const posixLoaderSetting = /^(?:LD|DYLD)_[A-Z0-9_]+$/u;
 
 function rawToolValue(value: string): boolean {
-  return (windows ? /[\ud800-\udfff]/u : /[\udc80-\udcff]/u).test(value);
+  return /[\udc80-\udcff]/u.test(value);
 }
 
 function selectedBundledRipgrep(
@@ -235,10 +233,7 @@ function linkTarget(path: string): string | undefined {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    if (!("isNameSurrogate" in info) || !info.isNameSurrogate()) return;
-    // SDK source paths are UTF-8. An unreadable reparse target cannot be trusted.
-    if (!path.isWellFormed())
-      throw new Error("Cannot inspect this Windows link");
+    if (!info.isSymbolicLink()) return;
     return windowsLinkPath(
       decodeUtf8(readlinkSync(fsPath(path), { encoding: "buffer" })),
     );
@@ -510,7 +505,6 @@ function* trustedTools(
   name: "git" | "rg",
   target: string,
   protectedRoot: string,
-  rawWindowsLookup = false,
 ): Generator<string, undefined> {
   const configured =
     name === "git" ? environmentValue("CODEX_SECURITY_GIT") : undefined;
@@ -531,18 +525,8 @@ function* trustedTools(
       : directories.flatMap((entry) => {
           const directory =
             windows && name === "git" ? entry.replace(/^"|"$/gu, "") : entry;
-          let nativeWindowsLookup = rawWindowsLookup;
-          if (windows && name === "rg") {
-            try {
-              nativeWindowsLookup ||= rawToolValue(
-                canonical(resolve(target, directory)),
-              );
-            } catch {
-              return [];
-            }
-          }
           const names = windows
-            ? name === "rg" && !nativeWindowsLookup
+            ? name === "rg"
               ? ["rg.com", "rg.exe"]
               : [`${name}.exe`, `${name}.com`]
             : [name];
@@ -707,7 +691,7 @@ function spawnTool(
     ...(typeof options.cwd === "string" ? [options.cwd] : []),
     ...Object.values(environment),
   ];
-  if (!values.some(rawToolValue)) {
+  if (windows || !values.some(rawToolValue)) {
     try {
       return {
         child: spawn(command, args, { ...options, stdio }),
@@ -723,15 +707,6 @@ function spawnTool(
       )
         throw error;
     }
-  }
-  if (windows) {
-    const binary = createRequire(import.meta.url).resolve(
-      `./native/${nativeTarget}/windows.node`,
-    );
-    return {
-      child: spawnWindowsProcess(binary, command, args, options, environment),
-      failureMarker: undefined,
-    };
   }
   // Node encodes argv/cwd as UTF-8. POSIX sh can reconstruct raw filename bytes
   // with its builtin printf; a sentinel preserves trailing newlines in each value.
@@ -856,10 +831,8 @@ export async function runRipgrep(
     "RIPGREP_CONFIG_PATH",
     "CODEX_SECURITY_GIT",
   ]);
-  const rawWindowsLookup =
-    windows && [repo, ...args, ...Object.values(inherited)].some(rawToolValue);
   let denied: unknown;
-  for (const command of trustedTools("rg", repo, root, rawWindowsLookup)) {
+  for (const command of trustedTools("rg", repo, root)) {
     try {
       return await collect(
         spawnInventoryTool(
@@ -970,36 +943,11 @@ export async function git(repo: string, args: string[]) {
 }
 
 export function decodeGitPath(data: Buffer): string {
-  if (!windows) return decodePosixBytes(data);
-  // Git index paths can contain UTF-8-encoded lone UTF-16 code units on Windows.
-  return data
-    .toString("latin1")
-    .split(/(\xed[\xa0-\xbf][\x80-\xbf])/u)
-    .map((part) =>
-      /^\xed[\xa0-\xbf][\x80-\xbf]$/u.test(part)
-        ? String.fromCharCode(
-            0xd000 |
-              ((part.charCodeAt(1) & 0x3f) << 6) |
-              (part.charCodeAt(2) & 0x3f),
-          )
-        : decodeUtf8(Buffer.from(part, "latin1")),
-    )
-    .join("");
+  return windows ? data.toString() : decodePosixBytes(data);
 }
 
 export function encodeGitPath(value: string): Buffer {
-  if (!windows) return encodePosixPath(value);
-  return Buffer.concat(
-    value.split(/([\ud800-\udfff])/u).map((part) => {
-      if (!/^[\ud800-\udfff]$/u.test(part)) return Buffer.from(part);
-      const unit = part.charCodeAt(0);
-      return Buffer.from([
-        0xe0 | (unit >> 12),
-        0x80 | ((unit >> 6) & 0x3f),
-        0x80 | (unit & 0x3f),
-      ]);
-    }),
-  );
+  return windows ? Buffer.from(value) : encodePosixPath(value);
 }
 
 function gitLine(data: Buffer): string {
@@ -1099,10 +1047,7 @@ export async function directoryPaths(
       throw error;
     }
     found.add(path);
-    if (
-      metadata.isDirectory() &&
-      !("isNameSurrogate" in metadata && metadata.isNameSurrogate())
-    ) {
+    if (metadata.isDirectory()) {
       const nestedRoot = await git(path, ["rev-parse", "--show-toplevel"]);
       const nested =
         nestedRoot.status === 0 && sameFile(gitLine(nestedRoot.stdout), path)
@@ -1117,7 +1062,6 @@ export async function directoryPaths(
 export interface Change {
   path: string;
   status: string;
-  renameSource?: string;
 }
 async function changed(repo: string, args: string[]): Promise<Change[]> {
   const result = await git(repo, [
@@ -1146,13 +1090,15 @@ async function changed(repo: string, args: string[]): Promise<Change[]> {
   for (let index = 0; index < fields.length;) {
     const metadata = fields[index++]!.split(" "),
       status = metadata.at(-1)![0]!;
-    const renameSource = status === "R" ? fields[index] : undefined;
+    // Keep the removed regular path even when Git detects a rename.
+    const wasFile = metadata[0]!.startsWith(":100");
+    if (status === "R" && wasFile)
+      changes.push({ path: fields[index]!, status: "D" });
     if (status === "C" || status === "R") index++;
     const path = fields[index++]!;
-    if (
-      (status === "D" ? metadata[0]!.slice(1) : metadata[1]!).startsWith("100")
-    )
-      changes.push({ path, status, renameSource });
+    if (metadata[1]!.startsWith("100")) changes.push({ path, status });
+    else if (wasFile && (status === "D" || status === "T"))
+      changes.push({ path, status: "D" });
   }
   return changes;
 }
@@ -1163,10 +1109,14 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const unstaged = await changed(repo, [base]),
-    staged = await changed(repo, ["--cached", base]);
-  const result = new Map(staged.map((change) => [change.path, change]));
-  for (const change of unstaged) result.set(change.path, change);
+  // A staged removal may have been undone. Take removals only from the
+  // diff between the baseline and the working tree.
+  const result = new Map<string, string>();
+  for (const { path, status } of await changed(repo, ["--cached", base])) {
+    if (status !== "D") result.set(path, status);
+  }
+  for (const { path, status } of await changed(repo, [base]))
+    result.set(path, status);
   function localStatus(path: string, status: string): string | undefined {
     if (path.split("/").some((part) => sourceMetadata.has(part))) return;
     if (status === "D") return status;
@@ -1181,31 +1131,48 @@ export async function changedPaths(
   }
 
   const selected = new Map<string, string>();
-  for (const { path, status, renameSource } of result.values()) {
+  for (const [path, status] of result) {
     const chosen = localStatus(path, status);
     if (chosen) selected.set(path, chosen);
-    else if (
-      renameSource !== undefined &&
-      !selected.has(renameSource) &&
-      localStatus(renameSource, "D")
-    )
-      selected.set(renameSource, "D");
   }
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
-  ))
-    if (!path.endsWith("/") && localStatus(path, "A")) selected.set(path, "A");
+  )) {
+    if (!path.endsWith("/")) {
+      if (localStatus(path, "A")) selected.set(path, "A");
+      continue;
+    }
+    // Git reports an untracked nested repository as a single directory.
+    // Use the nested index and ignore rules, just like a directory scan.
+    if (path.split("/").some((part) => sourceMetadata.has(part))) continue;
+    const directory = append(repo, path.slice(0, -1));
+    if (linkedParent(repo, directory) || !lstat(directory).isDirectory())
+      continue;
+    const files = await directoryPaths(directory);
+    if (!files)
+      throw new Error("Could not inspect untracked directory: " + path);
+    for (const child of files) {
+      const name = inside(repo, child);
+      if (localStatus(name, "A")) selected.set(name, "A");
+    }
+  }
   return [...selected].map(([path, status]) => ({ path, status }));
 }
 
-/** Consume each complete blob while retaining at most the preview prefix. */
-export async function blobSamples(
+interface BlobPreview {
+  binary: boolean;
+  preview: string;
+}
+
+/** Classify the complete blob, retaining only the requested text between blobs. */
+export async function blobPreviews(
   repo: string,
-  names: string[],
-): Promise<([Buffer, boolean] | undefined)[]> {
-  if (!names.length) return [];
+  requests: { name: string; previewBytes: number }[],
+): Promise<(BlobPreview | undefined)[]> {
+  if (!requests.length) return [];
+  const names = requests.map(({ name }) => name);
   const nulInput = names.some((name) => /[\r\n]/u.test(name));
   const separator = nulInput ? "\0" : "\n";
   const child = gitProcess(repo, [
@@ -1221,13 +1188,14 @@ export async function blobSamples(
   child.stderr.resume();
   child.stdin.on("error", () => {});
   child.stdin.end(encodeGitPath(names.join(separator) + separator));
-  const result: ([Buffer, boolean] | undefined)[] = [];
+  const result: (BlobPreview | undefined)[] = [];
   let pending = Buffer.alloc(0),
     remaining: number | undefined,
+    previewBytes = 0,
     sampler = createSourceSampler();
   try {
     for await (const chunk of child.stdout) {
-      pending = Buffer.concat([pending, chunk as Buffer]);
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length) {
         if (remaining === undefined) {
           const end = pending.indexOf(0x0a);
@@ -1239,7 +1207,8 @@ export async function blobSamples(
             continue;
           }
           remaining = Number(header.at(-1));
-          sampler = createSourceSampler();
+          previewBytes = requests[result.length]?.previewBytes ?? 0;
+          sampler = createSourceSampler({ preview: previewBytes > 0 });
         }
         if (remaining > 0) {
           const length = Math.min(remaining, pending.length),
@@ -1252,7 +1221,11 @@ export async function blobSamples(
         if (!pending.length) break;
         if (pending[0] !== 0x0a) throw new Error("Invalid Git blob framing");
         pending = pending.subarray(1);
-        result.push(sampler.finish());
+        const [sample, binary] = sampler.finish();
+        result.push({
+          binary,
+          preview: binary ? "" : renderTextPreview(sample, previewBytes),
+        });
         remaining = undefined;
       }
     }

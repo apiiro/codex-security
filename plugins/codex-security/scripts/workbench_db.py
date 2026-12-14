@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sqlite3
 import stat
 import sys
@@ -17,7 +16,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -46,14 +45,17 @@ import workbench_scan_usage as scan_usage
 from finalize_scan_contract import (
     PRODUCER_NAME,
     ContractError,
+    FindingScope,
     RecoverableContractError,
     _prepare_scan_finalization,
+    _require_scan_directory,
     _write_prepared_scan_finalization,
     finalize_scan,
     manifest_is_sealed,
     open_scan_local_file_descriptor,
 )
 from finding_preview import bounded_finding_details
+from report_projection import WRITEUP_REPORT_PATH_RE
 from windows_scan_local_files import pin_replay_metadata
 from workbench import handoff
 from workbench.storage import (
@@ -66,7 +68,6 @@ from workbench_cli import parse_args
 from workbench_constants import (
     ARTIFACTS,
     CLAIM_LEASE_SECONDS,
-    DELIVERED_ACTION_LEASE_SECONDS,
     FINDING_ABSOLUTE_PATH_BYTES,
     FINDING_LEVEL_BYTES,
     FINDING_LOCATION_ORDER_SQL,
@@ -131,14 +132,11 @@ from workbench_target import (
     clean_worktree_content_digest,
     copy_directory_excluding,
     copy_git_worktree_files,
-    diff_scope_file_count,
     diff_snapshot_digest,
     directory_content_digest,
-    directory_snapshot_regular_file_count,
     git_command,
     git_output,
     git_revision,
-    git_submodule_entries,
     git_target_metadata,
     git_worktree_context,
     rejected_checkout_roots,
@@ -147,9 +145,9 @@ from workbench_target import (
     require_scan_target_identity,
     require_scan_target_unchanged,
     restore_directory_junctions,
+    saved_target_warnings,
     scan_target_warning,
     scoped_git_discovery,
-    scoped_regular_file_count,
     worktree_content_digest,
     worktree_content_digest_for_context,
 )
@@ -162,6 +160,7 @@ from workbench_target_state import (
 )
 from workbench_validation import (
     bounded_output_text,
+    encode_scan_cost,
     optional_text,
     parse_scan_cost,
     path_within_scope,
@@ -176,7 +175,6 @@ from workbench_validation import (
 
 FINDING_ARTIFACT_DIRECTORIES_LIMIT = 80
 FINDING_ARTIFACTS_LIMIT = 40
-FINDING_WRITEUP_REPORT_PATH = re.compile(r"^findings/([a-z0-9][a-z0-9._-]*)/\1\.md$")
 
 
 def now() -> str:
@@ -356,8 +354,20 @@ def requested_scan_file_paths(scan: sqlite3.Row) -> list[str]:
     return recipe.get("scopeFilePaths", [])
 
 
-def requested_finding_scope(scan: sqlite3.Row) -> list[tuple[str, bool]]:
-    """Return requested paths paired with whether the stored recipe identified each one as a file."""
+def requested_finding_scope(scan: sqlite3.Row) -> FindingScope:
+    """Use the frozen diff inventory when available, or the scan’s original path selection."""
+    if scan["recipe_json"] and json.loads(scan["recipe_json"]).get("mock") is True:
+        # Only a registered mock launch writes fictional mock/*.ts locations.
+        return [("mock", False)]
+    if scan["mode"] == "diff" and scan["source_scopes_json"]:
+        saved = json.loads(scan["source_scopes_json"])
+        if "diffPaths" in saved:
+            if saved["diffPaths"] is None:
+                raise SystemExit(
+                    "Diff inventory was unavailable at registration. "
+                    "Start a new scan with the required Git objects available locally."
+                )
+            return frozenset(saved["diffPaths"])
     files = {PurePosixPath(path) for path in requested_scan_file_paths(scan)}
     return [(path, PurePosixPath(path) in files) for path in requested_scan_paths(scan)]
 
@@ -694,20 +704,11 @@ def scan_target_root(scan_root: str | None, target: Path) -> Path:
     target_root = root / safe_segment(target.name)
     if os.name != "nt":
         target_root = target_root.resolve()
+        if root.resolve() not in target_root.parents:
+            raise SystemExit("The scan artifact directory must stay within the scan root.")
     if target_root == target or target in target_root.parents:
         raise SystemExit("The scan artifact directory must be outside the selected target.")
     return target_root
-
-
-def scan_scope_file_count(
-    target: Path, paths: list[str], diff_target: dict[str, str] | None
-) -> int | None:
-    if diff_target is not None:
-        return diff_scope_file_count(target, diff_target)
-    return sum(
-        1 if (target / path).is_file() else directory_snapshot_regular_file_count(target / path)
-        for path in paths
-    )
 
 
 def require_working_tree_unchanged(target: Path, diff_target: dict[str, str] | None) -> None:
@@ -792,7 +793,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
         )
         if diff_target is not None and not target_summary:
             target_summary = diff_target_summary(diff_target)
-        scope_file_count = scan_scope_file_count(target, [scope], diff_target)
         target_identity = scan_target_identity(
             target,
             diff_target,
@@ -802,7 +802,7 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             target,
             target_identity,
             [scope],
-            diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+            diff_target=diff_target,
         )
         target_root = scan_target_root(args.scan_root, target)
         require_working_tree_unchanged(target, diff_target)
@@ -862,7 +862,6 @@ def start_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict
             source_scopes=source_scopes,
             target_root=target_root,
             target_summary=target_summary,
-            scope_file_count=scope_file_count,
             timestamp=timestamp,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
@@ -908,14 +907,13 @@ def _start_prompt_driven_scan(
     target_summary = optional_text(args.target_summary, maximum=2400)
     if diff_target is not None and not target_summary:
         target_summary = diff_target_summary(diff_target)
-    scope_file_count = scan_scope_file_count(target, [scope], diff_target)
     diff_identity = scan_diff_identity(diff_target)
     target_identity = scan_target_identity(target, diff_target)
     source_scopes = capture_source_scopes(
         target,
         target_identity,
         [scope],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
+        diff_target=diff_target,
     )
     target_root = scan_target_root(args.scan_root, target)
 
@@ -1045,7 +1043,6 @@ def _start_prompt_driven_scan(
                 source_scopes=source_scopes,
                 target_root=target_root,
                 target_summary=target_summary,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 model=args.model,
@@ -1165,7 +1162,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
     scan_id = require_uuid(args.scan_id, "scan-id")
     with scan_completion_lock(scan_id):
         scan = require_scan(connection, scan_id)
-        stored = json.loads(scan["cost_json"]) if scan["cost_json"] is not None else {}
+        stored = scan_usage.stored_scan_cost_fields(scan["cost_json"], for_merge=True)
         usage = stored.get("usage", {})
         completion = usage.get("completion")
         if scan["status"] != "complete" or not completion:
@@ -1194,7 +1191,7 @@ def finalize_scan_usage(connection: sqlite3.Connection, args: argparse.Namespace
                 usage["completion"] = {**completion, "finalized": True}
             fields = scan_usage.merge_scan_usage_fields(stored, {"usage": usage})
             fields["usage"]["completion"] = usage["completion"]
-            cost_json = parse_scan_cost(json.dumps(fields))
+            cost_json = encode_scan_cost(fields)
             with connection:
                 connection.execute(
                     "UPDATE scans SET cost_json = ? WHERE id = ?", (cost_json, scan_id)
@@ -1270,6 +1267,12 @@ def budget_exhausted_draft(
     saved_results.budget_exhausted_draft(sys.modules[__name__], scan, scan_dir, candidates, warning)
 
 
+def completion_context(connection: sqlite3.Connection, scan_id: str) -> dict[str, Any]:
+    context = scan_context(connection, scan_id)
+    context["targetWarnings"] = saved_target_warnings(context["scan"]["warnings"])
+    return context
+
+
 def complete_scan_locked(
     connection: sqlite3.Connection,
     scan_id: str,
@@ -1296,13 +1299,10 @@ def complete_scan_locked(
         )
     deep_scan.require_deep_scan_ready_for_parent_completion(connection, scan)
     warnings = json.loads(scan["completion_warnings_json"])
-    target_warnings: list[str] = []
 
     def add_warning() -> None:
-        if (warning := scan_target_warning(scan)) is not None:
-            for items in (target_warnings, warnings):
-                if warning not in items:
-                    items.append(warning)
+        if (warning := scan_target_warning(scan)) is not None and warning not in warnings:
+            warnings.append(warning)
 
     add_warning()
     scan_dir = require_canonical_scan_directory(Path(scan["scan_dir"]))
@@ -1335,18 +1335,15 @@ def complete_scan_locked(
                 f"{', '.join(missing_drafts)}. Check that the scan agent can run shell "
                 "commands and write to the scan directory before retrying."
             )
-    merge_parent_draft = (
-        scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed
-    )
     wrote = False
     try:
-        with (
-            saved_results.preserve_parent_head_on_error(scan_dir)
-            if merge_parent_draft
-            else nullcontext()
-        ):
-            draft_documents = (
-                saved_results.merge_saved_results(
+        with ExitStack() as preparation:
+            draft_documents = None
+            if scan["mode"] != "deep" and current_manifest_path is not None and not already_sealed:
+                created_paths = preparation.enter_context(
+                    saved_results.discard_rejected_checkpoints(scan_dir)
+                )
+                draft_documents = saved_results.merge_saved_results(
                     scan_dir,
                     scan["id"],
                     completion_binding,
@@ -1355,10 +1352,8 @@ def complete_scan_locked(
                     stopped=False,
                     scan_mode=scan["mode"],
                     reason="",
+                    created_paths=created_paths,
                 )
-                if merge_parent_draft
-                else None
-            )
             completion_manifest = draft_documents[0] if draft_documents else current_manifest
             if (
                 completion_manifest is not None
@@ -1375,7 +1370,7 @@ def complete_scan_locked(
                 recover_unsealed=scan["mode"] != "deep",
                 allow_missing_writeups=True,
                 draft_documents=draft_documents,
-                finding_scope=requested_finding_scope(scan) if scan["mode"] == "deep" else None,
+                finding_scope=requested_finding_scope(scan),
             )
         warnings.extend(warning for warning in prepared.warnings if warning not in warnings)
         add_warning()
@@ -1422,12 +1417,22 @@ def complete_scan_locked(
     }
     manifest_digest = published_manifest_digest(scan_dir, manifest)
     reported_count = progress.reported_scope_file_count(_WORKBENCH_DB_CONTEXT, scan)
+    finalized_review_json = None
+    if not prepared.was_sealed and "coverageRef" not in manifest["scan"]:
+        finalized_review_json = json.dumps(
+            {"manifestDigest": manifest_digest, "deferred": prepared.coverage["deferred"]},
+            allow_nan=False,
+        )
     if prepare_only:
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             updated = connection.execute(
-                "UPDATE scans SET completion_warnings_json = ? WHERE id = ? AND status = 'running'",
-                (json.dumps(warnings), scan["id"]),
+                """
+                UPDATE scans SET completion_warnings_json = ?,
+                    finalized_review_json = COALESCE(?, finalized_review_json)
+                WHERE id = ? AND status = 'running'
+                """,
+                (json.dumps(warnings), finalized_review_json, scan["id"]),
             )
             if updated.rowcount != 1:
                 raise SystemExit("Only a running scan can be prepared for completion.")
@@ -1447,9 +1452,7 @@ def complete_scan_locked(
                         scan["handoff_claim_token"],
                     ),
                 )
-        context = scan_context(connection, scan["id"])
-        context["targetWarnings"] = target_warnings
-        return context
+        return completion_context(connection, scan["id"])
 
     measured_usage = scan_usage.collect_scan_usage_safely(
         connection,
@@ -1472,7 +1475,7 @@ def complete_scan_locked(
         measured_usage["warnings"] = sorted(
             {*measured_usage.get("warnings", []), "turn_in_progress"}
         )
-    cost_json = parse_scan_cost(json.dumps(cost_fields))
+    cost_json = encode_scan_cost(cost_fields)
     connection.execute("BEGIN IMMEDIATE")
     with connection:
         timestamp = manifest["scan"]["completedAt"]
@@ -1523,7 +1526,9 @@ def complete_scan_locked(
             UPDATE scans
             SET status = 'complete', phase = 'reporting', completed_at = ?, updated_at = ?,
                 log_completed_at = ?, seal_manifest_digest = ?, cost_json = ?,
-                completion_warnings_json = ?
+                completion_warnings_json = ?,
+                finalized_review_json = COALESCE(?, finalized_review_json),
+                completed_scope_file_count = ?
             WHERE id = ? AND status = 'running'
             """,
             (
@@ -1533,22 +1538,18 @@ def complete_scan_locked(
                 manifest_digest,
                 cost_json,
                 json.dumps(warnings),
+                finalized_review_json,
+                reported_count,
                 scan["id"],
             ),
         )
         if updated.rowcount != 1:
             raise SystemExit("Only a running scan can be completed.")
-    context = scan_context(connection, scan["id"])
-    context["targetWarnings"] = target_warnings
-    return context
+    return completion_context(connection, scan["id"])
 
 
 def require_cli_scan_directory(repository: Path, args: argparse.Namespace) -> Path:
-    # Registration uses an empty output, including the replacement created with
-    # the original DACL after archival. Check that ACL before moving any results.
-    scan_dir = require_canonical_scan_directory(
-        Path(args.scan_dir).expanduser(), writable_output=True
-    )
+    scan_dir = require_canonical_scan_directory(Path(args.scan_dir).expanduser())
     if scan_dir == repository or repository in scan_dir.parents or scan_dir in repository.parents:
         raise SystemExit(
             "The scan artifact directory must be outside and not contain the selected target."
@@ -1588,8 +1589,10 @@ def register_cli_scan(
     hosted = False
     surface = None
     package_version = None
+    requested_scan_id = None
     if args.registration_json_stdin:
         registration = json.load(sys.stdin)
+        requested_scan_id = registration.get("scanId")
         recipe_json = json.dumps(registration["recipe"], ensure_ascii=False, separators=(",", ":"))
         hosted = registration.get("hosted") is True
         user_context = registration.get("userContext")
@@ -1599,6 +1602,7 @@ def register_cli_scan(
         if isinstance(registration.get("packageVersion"), str):
             package_version = registration["packageVersion"] or None
     else:
+        registration = {}
         recipe_json = sys.stdin.read() if args.recipe_json_stdin else args.recipe_json
     recipe = parse_scan_recipe(recipe_json, repository)
     launch_kind = "scan"
@@ -1606,9 +1610,14 @@ def register_cli_scan(
         launch_kind = "import"
     elif recipe.get("mock") is True:
         launch_kind = "mock"
+    config = recipe["config"] if launch_kind == "scan" else {}
+    # File profiles can resolve settings omitted from the replay recipe.
+    model = registration.get("model", config.get("model"))
+    effort = registration.get("reasoningEffort", config.get("model_reasoning_effort"))
     requested_target = recipe["target"]
     paths = requested_target["paths"]
     recipe.pop("_codexSecurityFileScopes", None)
+    recipe.pop("_codexSecurityHostedScanId", None)
     # Capture host-observed kinds once; resumes and publication use the saved recipe.
     recipe.pop("scopeFilePaths", None)
     if file_paths := [path for path in paths if (repository / path).is_file()]:
@@ -1636,21 +1645,7 @@ def register_cli_scan(
         repository,
         target_identity,
         paths or ["."],
-        diff_target_kind=diff_target["kind"] if diff_target is not None else None,
-    )
-    exclusions = recipe.get("excludePaths", [])
-    scope_file_count = (
-        (
-            diff_scope_file_count(repository, diff_target, exclusions)
-            if diff_target is not None
-            else scoped_regular_file_count(repository, paths or ["."], exclusions)
-        )
-        if exclusions
-        else (
-            scoped_regular_file_count(repository, paths)
-            if mode == "standard" and len(paths) > 1
-            else scan_scope_file_count(repository, paths or ["."], diff_target)
-        )
+        diff_target=diff_target,
     )
     require_working_tree_unchanged(repository, diff_target)
     parent_scan_id = (
@@ -1659,7 +1654,11 @@ def register_cli_scan(
         else None
     )
     timestamp = now()
-    scan_id = str(uuid.uuid4())
+    scan_id = (
+        require_uuid(requested_scan_id, "scan-id")
+        if requested_scan_id is not None
+        else str(uuid.uuid4())
+    )
     workspace_id = str(uuid.uuid4())
 
     connection.execute("BEGIN IMMEDIATE")
@@ -1743,15 +1742,18 @@ def register_cli_scan(
                 source_scopes=source_scopes,
                 target_root=scan_dir.parent,
                 target_summary=None,
-                scope_file_count=scope_file_count,
                 timestamp=timestamp,
                 handoff_status="delivered",
                 scan_dir=scan_dir,
+                model=model if isinstance(model, str) else None,
+                reasoning_effort=effort if isinstance(effort, str) else None,
                 surface=surface,
                 package_version=package_version,
                 launch_kind=launch_kind,
                 hosted=hosted,
             )
+            if hosted and mode == "standard" and launch_kind == "scan":
+                recipe["_codexSecurityHostedScanId"] = scan_id
             connection.execute(
                 "UPDATE scans SET recipe_json = ?, parent_scan_id = ?, user_context = ? WHERE id = ?",
                 (
@@ -1790,23 +1792,14 @@ def register_cli_scan(
         ),
         "scanDir": str(scan_dir),
         "scanId": scan_id,
-        "scopeFileCount": scope_file_count,
+        "scopeFileCount": None,
         "targetId": target_id,
         "targetRevision": scan["target_revision"],
     }
 
 
 def set_scan_thread(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
-    scan = require_scan(connection, args.scan_id)
-    with connection:
-        connection.execute(
-            """UPDATE scans SET continuation_thread_id = ?1, updated_at = ?2,
-               recipe_json = CASE WHEN ?3 IS NULL THEN recipe_json
-                   ELSE json_insert(recipe_json, '$.timeBudgetStartedAt', ?3) END
-               WHERE id = ?4""",
-            (args.thread_id, now(), getattr(args, "time_budget_started_at", None), scan["id"]),
-        )
-    return {"scanId": scan["id"], "threadId": args.thread_id}
+    return handoff.set_scan_thread(connection, require_scan(connection, args.scan_id), args, now())
 
 
 def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
@@ -1834,9 +1827,14 @@ def set_scan_cost_limit(connection: sqlite3.Connection, args: argparse.Namespace
     return {"scanId": scan["id"], "maxCostUsd": limit}
 
 
-def coverage_summary_for_history(scan: sqlite3.Row) -> dict[str, Any]:
+def coverage_summary_for_history(
+    scan: sqlite3.Row, *, include_deferred: bool = False
+) -> dict[str, Any]:
     return scan_history.coverage_summary_for_history(
-        _WORKBENCH_DB_CONTEXT, scan, require_canonical_scan_directory
+        _WORKBENCH_DB_CONTEXT,
+        scan,
+        require_canonical_scan_directory,
+        include_deferred=include_deferred,
     )
 
 
@@ -1922,7 +1920,7 @@ def set_finding_triage(connection: sqlite3.Connection, args: argparse.Namespace)
             """,
             (occurrence["id"], args.status, close_reason, note, timestamp),
         )
-    return scan_context(connection, occurrence["scan_id"])
+    return scan_context(connection, occurrence["scan_id"], occurrence["id"])
 
 
 def require_finding_open(connection: sqlite3.Connection, occurrence_id: str) -> None:
@@ -1943,59 +1941,34 @@ def request_finding_remediation(
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
         scan = require_scan(connection, occurrence["scan_id"])
-        existing = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if existing is not None:
-            if existing["occurrence_id"] != occurrence["id"]:
-                raise SystemExit("This remediation request belongs to a different finding.")
+        if remediation_state.existing_request(connection, request_id, occurrence) is not None:
             return scan_context(connection, occurrence["scan_id"])
         base_revision, base_content_digest = remediation_checkout_snapshot(scan)
         connection.execute("BEGIN IMMEDIATE")
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        existing = connection.execute(
-            "SELECT * FROM finding_remediation_attempts WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if existing is not None:
-            if existing["occurrence_id"] != occurrence["id"]:
-                raise SystemExit("This remediation request belongs to a different finding.")
+        if remediation_state.existing_request(connection, request_id, occurrence) is not None:
             connection.commit()
             return scan_context(connection, occurrence["scan_id"])
         latest = remediation_state.latest_attempt(connection, occurrence["id"])
         if latest is not None:
-            active_operation = latest["pending_action"] is not None or latest["state"] in {
-                "requested",
-                "verifying",
-            }
-            if active_operation and (
-                latest["state"] != "failed" or remediation_state.remediation_claim_is_active(latest)
-            ):
+            state = latest["state"]
+            if state == "failed" and not remediation_state.remediation_claim_is_active(latest):
+                # Cancellation reveals the failed attempt again. Keep its retry action.
+                if token := latest["pending_action_claim_token"]:
+                    remediation_state.release_claim(
+                        connection, latest["request_id"], occurrence, token, timestamp
+                    )
+            elif latest["pending_action"] is not None or state in {"requested", "verifying"}:
                 raise SystemExit(
                     "Finish or retry the active remediation operation before regenerating."
                 )
-            if latest["state"] == "failed" and latest["pending_action"] is not None:
+            elif state in {"generated", "applied"}:
                 connection.execute(
                     """
                     UPDATE finding_remediation_attempts
-                    SET pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
-                        pending_action_delivered_at = NULL, updated_at = ?
-                    WHERE request_id = ?
-                    """,
-                    (timestamp, latest["request_id"]),
-                )
-            if latest["state"] in {"generated", "applied"}:
-                connection.execute(
-                    """
-                    UPDATE finding_remediation_attempts
-                    SET state = 'superseded', version = version + 1,
-                        pending_action = NULL, pending_action_claimed_at = NULL,
-                        pending_action_claim_token = NULL,
-                        pending_action_delivered_at = NULL, updated_at = ?
+                    SET state = 'superseded', version = version + 1, updated_at = ?
                     WHERE request_id = ?
                     """,
                     (timestamp, latest["request_id"]),
@@ -2049,16 +2022,9 @@ def request_finding_remediation_action(
             raise SystemExit(
                 f"Finding remediation cannot request {args.action} from {current['state']}."
             )
-        if current["patch_path"] is None or current["patch_digest"] is None:
-            raise SystemExit(
-                "Generated remediation states require a scan-local patch path and digest."
-            )
         require_matching_patch_digest(scan, current["patch_path"], current["patch_digest"])
         require_remediation_checkout_unchanged(
-            scan,
-            current,
-            require_base_content=args.action == "apply",
-            require_applied_content=args.action == "verify",
+            scan, current, require_applied_content=args.action == "verify"
         )
         connection.execute("BEGIN IMMEDIATE")
         timestamp = now()
@@ -2099,62 +2065,33 @@ def claim_finding_remediation_resend(
         timestamp = now()
         occurrence = require_occurrence(connection, args.occurrence_id)
         require_finding_open(connection, occurrence["id"])
-        current = remediation_state.require_request(connection, request_id, occurrence)
+        current = remediation_state.latest_attempt(connection, occurrence["id"])
+        if current is None or current["request_id"] != request_id:
+            raise SystemExit("Only the latest remediation attempt can be retried.")
         if current["pending_action"] is None:
             raise SystemExit("This remediation attempt does not have a pending host request.")
-        if current["pending_action_claim_token"] == action_token:
-            connection.commit()
-            result = scan_context(connection, occurrence["scan_id"])
-            result["actionToken"] = action_token
-            return result
-        delivered_at = current["pending_action_delivered_at"]
-        if delivered_at is not None:
-            updated = connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                    AND pending_action_claim_token = ? AND pending_action_delivered_at <= ?
-                """,
-                (
-                    timestamp,
-                    action_token,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    current["pending_action_claim_token"],
-                    stale_claim_before(DELIVERED_ACTION_LEASE_SECONDS),
-                ),
-            )
-            unavailable = (
-                "This remediation worker is still within its execution lease. Retry later."
-            )
-        else:
-            updated = connection.execute(
-                """
-                UPDATE finding_remediation_attempts
-                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
-                    pending_action_delivered_at = NULL, updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                    AND (
-                        pending_action_claim_token IS NULL
-                        OR pending_action_claimed_at IS NULL
-                        OR pending_action_claimed_at <= ?
+        previous_token = current["pending_action_claim_token"]
+        if previous_token != action_token:
+            # BEGIN IMMEDIATE holds the request stable through the ownership change.
+            active = remediation_state.remediation_claim_is_active(current)
+            if current["pending_action_delivered_at"] is not None:
+                if previous_token is None or active:
+                    raise SystemExit(
+                        "This remediation worker is still within its execution lease. Retry later."
                     )
+            elif current["pending_action_claimed_at"] is not None and active:
+                raise SystemExit(
+                    "This remediation host request is still owned by another panel. Retry after its lease expires."
+                )
+            connection.execute(
+                """
+                UPDATE finding_remediation_attempts
+                SET pending_action_claimed_at = ?, pending_action_claim_token = ?,
+                    pending_action_delivered_at = NULL, updated_at = ?
+                WHERE request_id = ?
                 """,
-                (
-                    timestamp,
-                    action_token,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    stale_claim_before(),
-                ),
+                (timestamp, action_token, timestamp, request_id),
             )
-            unavailable = "This remediation host request is still owned by another panel. Retry after its lease expires."
-        if updated.rowcount != 1:
-            raise SystemExit(unavailable)
     result = scan_context(connection, occurrence["scan_id"])
     result["actionToken"] = action_token
     return result
@@ -2192,16 +2129,7 @@ def release_finding_remediation_claim(
     timestamp = now()
     with connection:
         occurrence = require_occurrence(connection, args.occurrence_id)
-        connection.execute(
-            """
-            UPDATE finding_remediation_attempts
-            SET pending_action_claimed_at = NULL, pending_action_claim_token = NULL,
-                pending_action_delivered_at = NULL, updated_at = ?
-            WHERE request_id = ? AND occurrence_id = ? AND pending_action IS NOT NULL
-                AND pending_action_claim_token = ?
-            """,
-            (timestamp, request_id, occurrence["id"], action_token),
-        )
+        remediation_state.release_claim(connection, request_id, occurrence, action_token, timestamp)
     return scan_context(connection, occurrence["scan_id"])
 
 
@@ -2227,39 +2155,28 @@ def set_finding_remediation(
             )
         if current["pending_action_claim_token"] != action_token:
             raise SystemExit("This remediation host request is owned by a different action token.")
-        remediation_state.require_transition(current["state"], args.state)
-        remediation_state.require_pending_action(current, args.state)
+        action = remediation_state.require_transition(current, args.state)
         patch = sys.stdin.buffer.read() if args.patch_stdin else None
         patch_path, patch_digest = remediation_state.patch_metadata(
             current, args, patch, partial(require_scan_relative_file, scan)
         )
         base_revision = optional_text(args.base_revision, maximum=512)
-        if args.state in {"generated", "applied", "verifying", "verified"}:
-            if patch_path is None or patch_digest is None:
-                raise SystemExit(
-                    "Generated remediation states require a scan-local patch path and digest."
-                )
-            if patch is None:
-                require_matching_patch_digest(scan, patch_path, patch_digest)
-        if args.state == "generated":
-            require_remediation_checkout_unchanged(scan, current, require_base_content=True)
-            if patch is not None:
-                remediation_state.require_valid_patch(Path(scan["target_path"]), patch)
-        if args.state in {"applied", "verifying", "verified"}:
-            if base_revision != current["base_revision"]:
-                raise SystemExit(
-                    "The remediation base revision changed. Regenerate the patch before applying it."
-                )
-            if args.state in {"verifying", "verified"}:
-                require_remediation_checkout_unchanged(
-                    scan,
-                    current,
-                    require_applied_content=True,
-                )
+        if action is not None and patch is None:
+            require_matching_patch_digest(scan, patch_path, patch_digest)
+        if action in {"apply", "verify"} and base_revision != current["base_revision"]:
+            raise SystemExit(
+                "The remediation base revision changed. Regenerate the patch before applying it."
+            )
+        if action in {"generate", "verify"}:
+            require_remediation_checkout_unchanged(
+                scan, current, require_applied_content=action == "verify"
+            )
+        if patch is not None:
+            remediation_state.require_valid_patch(Path(scan["target_path"]), patch)
         if args.state == "verified" and verification_summary is None:
             raise SystemExit("Verified remediation requires a verification summary.")
         applied_content_digest = current["applied_content_digest"]
-        if args.state == "applied":
+        if action == "apply":
             applied_content_digest = require_reviewed_patch_applied(
                 scan,
                 current,
@@ -2272,48 +2189,38 @@ def set_finding_remediation(
             occurrence = require_occurrence(connection, args.occurrence_id)
             require_finding_open(connection, occurrence["id"])
             replace_failure_summary = current["state"] == "failed" and args.state != "failed"
+            # Verification retains the owned claim. Failure retains the action for a retry.
             updated = connection.execute(
                 """
                 UPDATE finding_remediation_attempts
-                SET state = ?, version = version + 1, patch_path = ?, patch_digest = ?,
-                    applied_content_digest = ?,
-                    pending_action = CASE
-                        WHEN ? IN ('verifying', 'failed') THEN pending_action ELSE NULL
-                    END,
-                    pending_action_claimed_at = CASE
-                        WHEN ? = 'verifying' THEN pending_action_claimed_at ELSE NULL
-                    END,
-                    pending_action_claim_token = CASE
-                        WHEN ? = 'verifying' THEN pending_action_claim_token ELSE NULL
-                    END,
-                    pending_action_delivered_at = CASE
-                        WHEN ? = 'verifying' THEN pending_action_delivered_at ELSE NULL
-                    END,
-                    summary = CASE WHEN ? THEN ? ELSE COALESCE(?, summary) END,
-                    verification_summary = COALESCE(?, verification_summary),
-                    updated_at = ?
-                WHERE request_id = ? AND occurrence_id = ? AND version = ?
-                    AND pending_action_claim_token = ?
+                SET state = :state, version = version + 1,
+                    patch_path = :patch_path, patch_digest = :patch_digest,
+                    applied_content_digest = :applied_content_digest,
+                    pending_action = CASE WHEN :state IN ('verifying', 'failed') THEN pending_action END,
+                    (pending_action_claimed_at, pending_action_claim_token, pending_action_delivered_at) = (
+                        SELECT pending_action_claimed_at, pending_action_claim_token, pending_action_delivered_at
+                        WHERE :state = 'verifying'
+                    ),
+                    summary = CASE WHEN :replace_failure_summary THEN :summary ELSE COALESCE(:summary, summary) END,
+                    verification_summary = COALESCE(:verification_summary, verification_summary),
+                    updated_at = :timestamp
+                WHERE request_id = :request_id AND occurrence_id = :occurrence_id
+                    AND version = :expected_version AND pending_action_claim_token = :action_token
                 """,
-                (
-                    args.state,
-                    patch_path,
-                    patch_digest,
-                    applied_content_digest,
-                    args.state,
-                    args.state,
-                    args.state,
-                    args.state,
-                    replace_failure_summary,
-                    summary,
-                    summary,
-                    verification_summary,
-                    timestamp,
-                    request_id,
-                    occurrence["id"],
-                    args.expected_version,
-                    action_token,
-                ),
+                {
+                    "state": args.state,
+                    "patch_path": patch_path,
+                    "patch_digest": patch_digest,
+                    "applied_content_digest": applied_content_digest,
+                    "replace_failure_summary": replace_failure_summary,
+                    "summary": summary,
+                    "verification_summary": verification_summary,
+                    "timestamp": timestamp,
+                    "request_id": request_id,
+                    "occurrence_id": occurrence["id"],
+                    "expected_version": args.expected_version,
+                    "action_token": action_token,
+                },
             )
             if updated.rowcount != 1:
                 raise SystemExit(
@@ -2421,7 +2328,6 @@ def require_reviewed_patch_applied(
         repository, pathspec = git_worktree_context(target)
         if git_dir is None:
             raise SystemExit("Could not inspect the selected Git working tree.")
-        excluded += tuple(path for path, _ in git_submodule_entries(target))
     with (
         tempfile.TemporaryDirectory(prefix="codex-security-remediation-") as temporary,
         ExitStack() as pins,
@@ -2441,7 +2347,9 @@ def require_reviewed_patch_applied(
             checkout = checkout_root
             junctions = copy_directory_excluding(target, checkout, excluded)
         else:
-            _, junctions = copy_git_worktree_files(target, checkout_root, excluded)
+            _, junctions = copy_git_worktree_files(
+                target, checkout_root, excluded, deinitialize_gitlinks=True
+            )
         short, replay_root = remediation_state.reverse_reviewed_patch(
             target,
             checkout_root,
@@ -2496,16 +2404,11 @@ def require_remediation_checkout_unchanged(
     scan: sqlite3.Row,
     remediation: sqlite3.Row,
     *,
-    require_applied_content: bool = False,
-    require_base_content: bool = False,
+    require_applied_content: bool,
 ) -> None:
-    expected_digest = (
-        remediation["applied_content_digest"]
-        if require_applied_content
-        else remediation["base_content_digest"]
-        if require_base_content
-        else None
-    )
+    expected_digest = remediation[
+        "applied_content_digest" if require_applied_content else "base_content_digest"
+    ]
     _, content_digest = remediation_checkout_snapshot(
         scan, expected_revision=remediation["base_revision"], expected_digest=expected_digest
     )
@@ -2527,7 +2430,11 @@ def require_scan_relative_file(scan: sqlite3.Row, value: str) -> str:
     return parsed.as_posix()
 
 
-def require_matching_patch_digest(scan: sqlite3.Row, patch_path: str, patch_digest: str) -> None:
+def require_matching_patch_digest(
+    scan: sqlite3.Row, patch_path: str | None, patch_digest: str | None
+) -> None:
+    if patch_path is None or patch_digest is None:
+        raise SystemExit("Generated remediation states require a scan-local patch path and digest.")
     if scan_local_file_digest(Path(scan["scan_dir"]), patch_path) != patch_digest:
         raise SystemExit("Patch digest does not match the scan-local patch file.")
 
@@ -2756,8 +2663,23 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
     )
     if result["scan"]["progress"]["status"] != "running":
         scan = require_scan(connection, args.scan_id)
+        include_details = (
+            getattr(args, "include_coverage_details", False) and scan["status"] == "complete"
+        )
+        if include_details:
+            files_total = result["scan"]["progress"]["coverage"]["filesTotal"]
+            if files_total is not None:
+                result["scan"]["sourceFileCountEstimated"] = (
+                    scan["completed_scope_file_count"] != files_total
+                )
         try:
-            result["scan"] = dict(result["scan"], coverage=coverage_summary_for_history(scan))
+            result["scan"] = dict(
+                result["scan"],
+                coverage=coverage_summary_for_history(
+                    scan,
+                    include_deferred=include_details,
+                ),
+            )
         except (OSError, RuntimeError, SystemExit):
             pass  # Historical artifacts may no longer be available or verifiable.
     return result
@@ -2766,18 +2688,36 @@ def get_scan(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[s
 def list_findings(connection: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     scan = require_scan(connection, args.scan_id)
     backfill_legacy_finding_details(connection, scan)
+    # Keep the rows, total and related findings on one snapshot after any legacy writes.
+    if connection.in_transaction:
+        return _finding_page(connection, scan, args)
+    with connection:
+        connection.execute("BEGIN")
+        return _finding_page(connection, scan, args)
+
+
+def _finding_page(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace
+) -> dict[str, Any]:
     limit = args.limit
+    occurrence_hash = getattr(args, "occurrence_hash", None)
     rows = scan_history.finding_occurrence_rows(
         connection,
         scan["id"],
         offset=args.offset,
         limit=limit,
+        occurrence_hash=occurrence_hash,
         query=args.query,
         severity=args.severity,
+        sort=getattr(args, "sort", None),
         status=args.status,
     )
     conditions, values = scan_history.finding_occurrence_conditions(
-        scan["id"], query=args.query, severity=args.severity, status=args.status
+        scan["id"],
+        query=args.query,
+        severity=args.severity,
+        status=args.status,
+        occurrence_hash=occurrence_hash,
     )
     total = connection.execute(
         f"""
@@ -2818,10 +2758,23 @@ def scan_result(
     to a different scan raises SystemExit.
     """
     backfill_legacy_finding_details(connection, scan)
-    scan = scan_history.scan_with_progress(connection, scan["id"])
+    # Recovery can replace findings and warnings together. Read them from one
+    # snapshot after legacy backfill, preserving any transaction the caller owns.
+    with scan_history.read_snapshot(connection):
+        return _scan_result(connection, scan["id"], occurrence_id, model_thread_id)
+
+
+def _scan_result(
+    connection: sqlite3.Connection,
+    scan_id: str,
+    occurrence_id: str | None,
+    model_thread_id: str | None,
+) -> dict[str, Any]:
+    scan = scan_history.scan_with_progress(connection, scan_id)
     handoff.require_tokenless_scan_owner(connection, scan, model_thread_id)
     artifact_rows = connection.execute(
-        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ?", (scan["id"],)
+        "SELECT kind, path FROM scan_artifacts WHERE scan_id = ? AND typeof(path) = 'text'",
+        (scan["id"],),
     )
     artifacts = {}
     for row in artifact_rows:
@@ -2910,6 +2863,7 @@ def scan_result(
             scan["progress_updated_at"],
             review_updated_at,
             finding_management_updated_at(connection, scan["id"]) or "",
+            key=scan_history.activity_timestamp_key,
         ),
         "userContext": scan["user_context"],
         "warnings": json.loads(scan["completion_warnings_json"]),
@@ -3109,47 +3063,33 @@ def finding_result(
 
 def finding_artifact_paths(scan_dir: Path, details: dict[str, Any]) -> list[str]:
     writeup = details.get("writeup")
-    if not isinstance(writeup, dict):
+    report_path = writeup.get("reportPath") if isinstance(writeup, dict) else None
+    if not isinstance(report_path, str) or not WRITEUP_REPORT_PATH_RE.fullmatch(report_path):
         return []
-    report_path = writeup.get("reportPath")
-    if (
-        not isinstance(report_path, str)
-        or FINDING_WRITEUP_REPORT_PATH.fullmatch(report_path) is None
-    ):
-        return []
-    report_relative = PurePosixPath(report_path)
-    artifacts = []
-    if scan_local_regular_file(scan_dir, report_path):
-        artifacts.append(report_path)
+    artifacts = [report_path] if scan_local_regular_file(scan_dir, report_path) else []
 
-    poc_relative = report_relative.parent / "poc"
-    poc_root = scan_dir.joinpath(*poc_relative.parts)
-    try:
-        if not stat.S_ISDIR(poc_root.stat(follow_symlinks=False).st_mode):
-            return artifacts
-    except OSError:
-        return artifacts
-
-    for directories_seen, (current_directory, directory_names, file_names) in enumerate(
-        os.walk(poc_root, topdown=True, followlinks=False), start=1
-    ):
-        if directories_seen > FINDING_ARTIFACT_DIRECTORIES_LIMIT:
-            break
-        current_path = Path(current_directory)
-        directory_names[:] = [
-            name for name in sorted(directory_names) if not (current_path / name).is_symlink()
-        ]
-        for file_name in sorted(file_names):
-            candidate = current_path / file_name
-            try:
-                relative_path = candidate.relative_to(scan_dir).as_posix()
-            except ValueError:
-                continue
-            if not scan_local_regular_file(scan_dir, relative_path):
-                continue
-            artifacts.append(relative_path)
-            if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
-                return artifacts
+    # Appending to the bounded list visits siblings before their descendants.
+    directories = [PurePosixPath(report_path).parent / "poc"]
+    visited = 0
+    while visited < len(directories):
+        directory = directories[visited]
+        visited += 1
+        try:
+            root = _require_scan_directory(scan_dir / directory)
+        except (ContractError, RuntimeError):
+            continue
+        _, children, files = next(os.walk(root), (None, [], []))
+        for name in sorted(files):
+            path = (directory / name).as_posix()
+            if scan_local_regular_file(scan_dir, path):
+                artifacts.append(path)
+                if len(artifacts) >= FINDING_ARTIFACTS_LIMIT:
+                    return artifacts
+        for name in sorted(children):
+            if len(directories) >= FINDING_ARTIFACT_DIRECTORIES_LIMIT:
+                break
+            if not os.path.islink(root / name):
+                directories.append(directory / name)
     return artifacts
 
 
@@ -3157,17 +3097,10 @@ def scan_local_regular_file(scan_dir: Path, relative_path: str) -> bool:
     try:
         if len(relative_path.encode("utf-8")) > FINDING_LOCATION_PATH_BYTES:
             return False
-        descriptor = open_scan_local_file_descriptor(
-            scan_dir,
-            relative_path,
-            f"finding artifact {relative_path}",
-        )
-    except (ContractError, OSError, UnicodeEncodeError):
+        os.close(open_scan_local_file_descriptor(scan_dir, relative_path, "scan artifact"))
+        return True
+    except (OSError, ValueError):
         return False
-    try:
-        return stat.S_ISREG(os.fstat(descriptor).st_mode)
-    finally:
-        os.close(descriptor)
 
 
 def read_finding_details(value: str) -> dict[str, Any]:
@@ -3238,14 +3171,11 @@ def patch_artifact_preview(
 
 def available_artifact_path(scan_dir: Path, candidate: Path) -> Path | None:
     try:
-        resolved_scan_dir = require_canonical_scan_directory(scan_dir)
-        resolved = candidate.resolve(strict=True)
-        resolved.relative_to(resolved_scan_dir)
-    except (FileNotFoundError, RuntimeError, SystemExit, ValueError):
+        scan_dir = require_canonical_scan_directory(scan_dir)
+        relative = candidate.relative_to(scan_dir).as_posix()
+    except (SystemExit, ValueError):
         return None
-    if os.path.normcase(resolved) != os.path.normcase(candidate) or not candidate.is_file():
-        return None
-    return resolved
+    return candidate if scan_local_regular_file(scan_dir, relative) else None
 
 
 def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | None:
@@ -3265,7 +3195,7 @@ def artifact_path(scan_dir: Path, file_name: str, *, required: bool) -> Path | N
     return resolved
 
 
-def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = False) -> Path:
+def require_canonical_scan_directory(scan_dir: Path) -> Path:
     scan_dir = scan_dir.absolute()
     try:
         metadata = scan_dir.lstat()
@@ -3278,12 +3208,11 @@ def require_canonical_scan_directory(scan_dir: Path, *, writable_output: bool = 
         scan_dir
     ):
         raise SystemExit("Scan directory must be an existing canonical non-symlink directory.")
-    # Re-check ownership and parents so the scan directory cannot be substituted.
     if os.name == "nt":
         from windows_scan_local_files import require_windows_output_path
 
         try:
-            require_windows_output_path(scan_dir, writable_output=writable_output)
+            require_windows_output_path(scan_dir)
         except OSError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -3415,6 +3344,7 @@ def main(*, before_archive: Callable[[], None] | None = None) -> None:
             "recover-scan-results": partial(
                 saved_results.recover_scan_results, _WORKBENCH_DB_CONTEXT
             ),
+            "prepare-scan-draft": partial(handoff.prepare_scan_draft, command_context),
             "write-scan-draft": partial(saved_results.write_scan_draft, _WORKBENCH_DB_CONTEXT),
             "save-scan-artifact": partial(saved_results.save_scan_artifact, _WORKBENCH_DB_CONTEXT),
             "mark-handoff-delivered": partial(handoff.mark_handoff_delivered, command_context),

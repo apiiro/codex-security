@@ -70,6 +70,7 @@ For a saved export, say which checkout and report to use. For an upstream read, 
 | “Import Veracode STATIC policy flaws for application A.”                 | Reads the application’s Findings API pages for `scan_type=STATIC`, retaining pagination and application links.                    | A flaw on the last page retains its native `issue_id` and application URL. [Veracode](veracode.md)                                    |
 | “Import Tenable findings A and B from this Code Repository asset.”       | Uses the Inventory export or existing CSVs, selects the asset and finding UUIDs, and checks the Git remote before saving locally. | Only A and B belong to the import. Cloud preview identifies Tenable as local-only. [Tenable One](tenable.md)                          |
 | “Import these Tenzai Test findings for this checkout.”                   | Reads the per-Test JSON export, retains native evidence and checks the declared source repository against a Git fetch remote.     | Select one Test's findings for this repository. Tenzai imports are local-only. [Tenzai](tenzai.md)                                    |
+| “Import these Apiiro risks for this checkout.”                           | Reads the saved SAST, OSS or secrets risk pages and checks the repository URL against a Git fetch remote.                         | Export one repository per file. Apiiro imports are local-only. [Apiiro](apiiro.md)                                                    |
 
 For the fresh-scan examples above, check the manifest path and installed version for Trivy and the rule ID and source line for Semgrep. For a CI artifact, edit the affected source file after the scan and check that the preview retains the line recorded in the report.
 
@@ -103,7 +104,7 @@ To preview an existing report for upload from the terminal, run `cs publish find
 
 ## Test each part
 
-Run these from the repository root after installing the pinned SDK/plugin dependencies and building the SDK and bundled plugin. Use a disposable checkout and private state directory. The publication tests start a local HTTP server and use real SQLite. [Test setup and native payload](../../sdk/typescript/TESTING.md#install-dependencies)
+Run these from the repository root after installing the pinned SDK/plugin dependencies and building the SDK and bundled plugin. Use a disposable checkout and private state directory. The publication tests start a local HTTP server and use real SQLite. [Test setup](../../sdk/typescript/TESTING.md#install-dependencies)
 
 **Local import and selection.** Import the same evidence twice. Expect two import IDs and the same finding version. Change the evidence, then try the first import ID. The SDK should ask for a new selection. Also try a different checkout and a parser row with a missing occurrence ID or a conflicting repository.
 

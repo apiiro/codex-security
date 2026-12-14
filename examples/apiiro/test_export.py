@@ -1,0 +1,104 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from export import apiiro_request, export
+
+REPOSITORY = "example-project-main"
+
+
+def page(*ids, next_token=None):
+    return json.dumps({"next": next_token, "items": [{"id": value} for value in ids]})
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.output = Path(temp.name) / "risks.json"
+        self.request = Mock()
+
+    def test_follows_next_tokens_and_writes_an_array_of_pages(self):
+        self.request.side_effect = [
+            page("a", "b", next_token="token 2"),
+            page("c", next_token="token-3"),
+            page(),
+        ]
+        self.assertEqual(export("secrets", REPOSITORY, self.output, self.request), (3, 3))
+        queries = []
+        for request in self.request.call_args_list:
+            endpoint = urlsplit(request.args[0])
+            self.assertEqual(endpoint.path, "/rest-api/v3/risks/secrets")
+            queries.append(parse_qs(endpoint.query))
+        for query in queries:
+            self.assertEqual(query["filters[RepositoryID]"], [REPOSITORY])
+            self.assertEqual(query["pageSize"], ["1000"])
+        self.assertEqual([query.get("next") for query in queries], [None, ["token 2"], ["token-3"]])
+        pages = json.loads(self.output.read_text())
+        self.assertEqual(
+            [[risk["id"] for risk in p["items"]] for p in pages], [["a", "b"], ["c"], []]
+        )
+
+    def test_each_category_uses_its_endpoint(self):
+        for category, path in [
+            ("sast", "/rest-api/v2/risks/sast"),
+            ("oss", "/rest-api/v2/risks/oss"),
+        ]:
+            with self.subTest(category=category):
+                self.request.side_effect = [page("a")]
+                output = self.output.with_name(f"{category}.json")
+                export(category, REPOSITORY, output, self.request)
+                self.assertEqual(urlsplit(self.request.call_args.args[0]).path, path)
+
+    def test_failures_leave_no_artifact(self):
+        for responses in ([json.dumps({"error": "denied"})], [page("a", next_token="t"), "[]"]):
+            with self.subTest(responses=responses), self.assertRaisesRegex(ValueError, "page"):
+                self.request.side_effect = responses
+                export("sast", REPOSITORY, self.output, self.request)
+            self.assertFalse(self.output.exists())
+
+    def test_existing_output_is_kept_and_nothing_is_requested(self):
+        self.output.write_bytes(b"previous")
+        with self.assertRaises(FileExistsError):
+            export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.request.assert_not_called()
+
+    def test_invalid_origin_or_token_is_rejected_without_echoing_the_token(self):
+        for url in ("http://apiiro.example.org", "https://apiiro.example.org/path", "apiiro"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "HTTPS origin"):
+                apiiro_request(url, "example-token")
+        with self.assertRaises(ValueError) as error:
+            apiiro_request("https://apiiro.example.org", "synthetic-private\r\nnext-header")
+        self.assertNotIn("synthetic-", str(error.exception))
+
+    def test_requests_use_the_fixed_origin_and_never_follow_redirects(self):
+        for status in (200, 302, 401):
+            with (
+                self.subTest(status=status),
+                patch("export.http.client.HTTPSConnection") as connect,
+            ):
+                response = Mock(status=status)
+                response.read.return_value = b"ready"
+                connection = connect.return_value
+                connection.getresponse.return_value = response
+                request = apiiro_request("https://apiiro.example.org:8443", "example-token")
+                if status == 200:
+                    self.assertEqual(request("/rest-api/v2/risks/sast"), b"ready")
+                else:
+                    with self.assertRaisesRegex(ValueError, str(status)):
+                        request("/rest-api/v2/risks/sast")
+                self.assertEqual(connect.call_args.args, ("apiiro.example.org", 8443))
+                connection.request.assert_called_once_with(
+                    "GET",
+                    "/rest-api/v2/risks/sast",
+                    headers={"Authorization": "Bearer example-token"},
+                )
+                connection.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

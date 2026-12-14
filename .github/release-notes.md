@@ -1,16 +1,15 @@
-<!-- release-version: 0.11.0 -->
+<!-- release-version: 0.13.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-Codex Security 0.11.0 adds two opt-in ways to investigate a finding. You can check whether a dependency advisory applies to your code or ask AWS Continuum to assess a code finding in a deployed environment.
+**Daybreak Blue is now the default when available.** With bundled Codex and the built-in OpenAI provider, Codex Security 0.13.0 automatically selects Daybreak Blue when your model and credentials support it. Standard is the fallback when available. You can still [choose a program explicitly](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#select-a-cyber-access-program).
 
-- **Dependency investigations.** Set `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1` and run `cs exploitability check "$CVE_ID" --format html` from your checkout. You can also supply captured call stacks. The check asks an independent reviewer to verify the evidence. The report shows which advisory conditions are met and where the evidence is incomplete. [Experimental CLI guide](https://github.com/openai/codex-security/blob/npm-v0.11.0/sdk/typescript/docs/cli.md#experimental-dependency-investigations)
-- **AWS Continuum validation.** Select a trusted project file that configures Continuum. The CLI sends findings to AWS when you request validation. The packaged plugin submits them automatically after a Standard, Deep, or diff scan with that file. Check the destination first. Finding details can contain sensitive information. Local validation notes stay on the host by default. Codex severity and `--fail-on-severity` stay unchanged. [Choose what to send and resume a check](https://github.com/openai/codex-security/blob/npm-v0.11.0/docs/validation-providers.md)
-- **Patch and verify.** On the original host, `cs patch` and `cs verify-fix` can reuse current Continuum evidence. They distinguish issue-wide results from findings assessed individually and evaluate the fix independently. If a finding moves to another issue, rerun `cs validate --scan` with the original options to refresh it. Disputed verdicts and scores require newer evidence.
-- **Deep Scan on Windows.** Deep Scan retries a heartbeat or receipt update when another process briefly holds the file open. If the write fails, the previous file stays intact.
-- **Workbench.** Listing global findings no longer hangs when a legacy finding links scans across worktrees.
+- **Dependency investigations (experimental).** Can your application reach vulnerable code in a dependency? [Investigate a CVE or package](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#quickstart) with `cs exploitability check` after setting `CODEX_SECURITY_ENABLE_DEPENDENCY_EXPLOITABILITY=1`. Trace calls from your code to the affected function and add runtime stack captures to see which workloads made those calls. The report brings together the verdict, supporting evidence and open questions for each vulnerability.
+- **Container migration (experimental).** Test a replacement image before switching. [Compare two images](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#experimental-container-migration) in a disposable Linux Docker environment to check startup, verify that data survives replacement and confirm the service runs with the expected non-root user and group. Run `codex-security optimize-container --experimental --skill` to get started.
+
+This release also fixes issues with scan recovery, cost estimates, patch verification and GitHub Actions. Scan summaries now show deferred reviews when available. Findings must cite a location in scope, and diff scans must cite a changed file.
 
 <!-- release-section: highlights:end -->
 
@@ -18,10 +17,21 @@ Codex Security 0.11.0 adds two opt-in ways to investigate a finding. You can che
 
 ## Upgrade notes
 
-The experimental CLI change requires no migration from 0.10.1. If a development build script called `cs exploitability run read-stacks`, switch to `cs exploitability run next --state "$STATE"` and read `workItem` and `receiptId` from its JSON output.
+- **Cyber access programs.** To keep using Standard, pass `--cyber-access-program standard` to `scan` or `scan-components`. For `bulk-scan`, set `scan.cyber_access_program` to `standard`. In the SDK, set `cyberAccessProgram` to `"standard"`. If catalog metadata is missing, automatic selection warns and requests Standard. If only Red is available, the scan stops before inference.
+- **Patch model.** With the built-in OpenAI provider, the CLI now prefers `gpt-6.2-astra` for compatible patch tasks. Discovery and validation keep their usual models. Use `--model` to [pin a model](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/cli.md#choose-a-patch-model).
+- **Working-tree scans.** `--working-tree` now includes untracked nested Git repositories. Use `--exclude-path` to omit directories. Keep scan state and output outside enclosing Git worktrees.
+- **GitHub Actions and SARIF.** Install [runner tools](https://github.com/openai/codex-security/blob/npm-v0.13.0/github-action/README.md#runtime) outside the checkout. Read scan IDs from `runs[].properties.codexSecurityScanId` so workflows can set their own upload category. Fall back to `runs[].automationDetails.id` for older, unmodified exports.
+- **Experimental dependency investigations.** Finish or export existing investigations with the CLI that created them. Start new investigations with a fresh `--state` path. Update [version 4 report readers](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#find-results-in-json) and [hosted integrations](https://github.com/openai/codex-security/blob/npm-v0.13.0/sdk/typescript/docs/dependency-exploitability.md#integrate-with-a-hosted-agent-platform) as described below.
 
-If a saved Continuum assessment shows `outdated`, keep the original state directory and repeat plugin completion or rerun the saved CLI validation on the same host before using the assessment for remediation.
+<details>
+<summary>Dependency report and hosted integration changes</summary>
 
-Static verification asks Codex to skip running the code. If you also pass `--assess-patch-risk`, the separate risk assessment may run local tests. [Patch verification guide](https://github.com/openai/codex-security/blob/npm-v0.11.0/sdk/typescript/docs/cli.md#patch-existing-findings)
+- Replace `analyses[].coverage.observations[].assessmentId` lookups with `analyses[].coverage.observations.ids[]`. Match each ID to `observationId` on a finding or coverage disposition.
+- When `audit.usage.cache_write_input_tokens_reported` is `false`, treat `cache_write_input_tokens` as a lower bound.
+- Pass a CVE ID to `run init <subject>` or supply a package such as `npm:sample-codec` with `--vuln-description`. Remove `cve` and `hypothesis` from JSON input.
+- Read `report` from `run draft` and `run finalize` JSON responses. These no longer include `attributions`. Use the `receiptId` from `run record-evidence` with `run read-evidence` to retrieve evidence.
+- For `--progress-events`, consume `stage`, `reviewed`, `report_ready` and `finished`. The CLI no longer emits `activity_started` or `activity_finished`.
+
+</details>
 
 <!-- release-section: upgrades:end -->

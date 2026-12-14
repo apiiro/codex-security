@@ -12,6 +12,7 @@ from typing import Any
 
 from finalize_scan_contract import (
     ContractError,
+    FindingScope,
     _finding_strength,
     _read_json,
     _recover_unsealed_findings,
@@ -19,6 +20,7 @@ from finalize_scan_contract import (
     _validate_schema_node,
     finding_candidate_id,
     finding_within_scope,
+    manifest_is_sealed,
     write_scan_local_bytes,
 )
 from review_state import uses_legacy_review
@@ -53,6 +55,7 @@ from workbench.saved_coverage import (
     _has_candidate_metadata,
     _inherit_coverage_sources,
     _merge_tied_parent_observations,
+    _normalize_worker_attempt_claims,
     _parent_observation_content,
     _project_worker_closure,
     _projected_worker_closure_sources,
@@ -110,7 +113,7 @@ def merge_saved_results(
     canonical_model: dict[str, Any] | None = None,
     canonical_model_source: str | None = None,
     canonical_sources: dict[str, str] | None = None,
-    finding_scope: list[tuple[str, bool]] | None = None,
+    finding_scope: FindingScope | None = None,
     preserve_canonical_parent: bool = False,
     project_worker_coverage: bool = False,
     created_paths: set[str] | None = None,
@@ -213,7 +216,7 @@ def merge_saved_results(
                         *(["coverage.json"] if uses_legacy_review(parent_scan) else []),
                     )
                 )
-            if not parent_scan.get("sealedAt") or allow_frozen_legacy_parent:
+            if not manifest_is_sealed(parent_scan) or allow_frozen_legacy_parent:
                 payload = _encoded(parent)
                 parent_digest = hashlib.sha256(payload).hexdigest()
                 parent_checkpoint = f"checkpoints/{parent_digest}.json"
@@ -545,8 +548,6 @@ def merge_saved_results(
                 parent_model_source = relative
                 parent_is_canonical = draft.get("canonicalParent") is True
                 break
-    projected_coverage = parent["reviewState"] if parent else {}
-    # V1 persists the review projection in the parent, without reducer sourceCoverage.
 
     coverage_receipts = partial(resolve_coverage_receipts, scan_dir)
 
@@ -706,6 +707,10 @@ def merge_saved_results(
         if latest_reducer_key is None or candidate_key > latest_reducer_key:
             latest_reducer_key = candidate_key
             latest_reducer = result_path
+
+    for draft in (parent, *drafts_by_path.values()):
+        if draft is not None:
+            _normalize_worker_attempt_claims(draft["reviewState"])
 
     if parent_heads:
         latest_observation = max(observed for observed, _ in parent_heads)
@@ -914,7 +919,7 @@ def merge_saved_results(
         return None
     if (
         parent_manifest
-        and parent_manifest["scan"].get("sealedAt")
+        and manifest_is_sealed(parent_manifest["scan"])
         and parent_manifest["scan"].get("status") == binding["status"]
         and parent_manifest["scan"].get("preservedSources") == source_digests
         and parent_manifest["scan"].get("preservedCheckpointHeads", {}) == checkpoint_heads
@@ -1173,7 +1178,7 @@ def merge_saved_results(
     represented_candidate_history: dict[tuple[str, str, Any, Any, Any], set[str]] = {}
     rejected_history: dict[tuple[str, str], list[dict[str, Any]]] = {}
     stopped_parent_seal = bool(
-        stopped and parent_manifest and parent_manifest["scan"].get("sealedAt")
+        stopped and parent_manifest and manifest_is_sealed(parent_manifest["scan"])
     )
 
     # A damaged canonical row must not replace a checkpoint's established identity.
@@ -2648,7 +2653,7 @@ def merge_saved_results(
             all_sources,
             prospective_tasks,
             surface_is_retained=surface_is_retained,
-            ambiguous_surface_ids=ambiguous_surface_ids,
+            ambiguous_pending_surface=ambiguous_pending_surface,
         )
 
         replaced_surfaces, surface_updates = _generic_surface_updates(
@@ -2977,6 +2982,7 @@ def merge_saved_results(
             _digest,
             preserve_canonical_parent=preserve_canonical_parent,
             all_sources=all_sources,
+            source_owners=source_owners,
             source_order=source_order,
             coverage_sources=coverage_sources,
             surface_ids_by_source=surface_ids_by_source,

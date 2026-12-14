@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from workbench_validation import optional_text, require_uuid
@@ -17,6 +20,55 @@ def require_handoff_claim_token(value: str) -> str:
     token = value.removeprefix(RECOVERY_HANDOFF_TOKEN_PREFIX) if recovery_token else value
     normalized = require_uuid(token, "claim-token")
     return f"{RECOVERY_HANDOFF_TOKEN_PREFIX}{normalized}" if recovery_token else normalized
+
+
+def prepare_scan_draft(
+    wb: Any, connection: sqlite3.Connection, args: argparse.Namespace
+) -> dict[str, Any]:
+    """Bind the hosted draft author before loading the scan for a draft write."""
+    if args.model_thread_id and args.scan_id == os.environ.get("CODEX_SECURITY_SCAN_ID"):
+        with connection:
+            connection.execute(
+                """UPDATE scans SET continuation_thread_id = ?, updated_at = ?
+                   WHERE id = ? AND scan_dir = ? AND canceled_at IS NULL
+                     AND json_extract(recipe_json, '$._codexSecurityHostedScanId') = id
+                     AND status = 'running' AND handoff_status = 'delivered'
+                     AND handoff_claim_token IS NULL AND continuation_thread_id IS NULL
+                     AND deep_scan_owner_thread_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM workspaces
+                                     WHERE id = scans.workspace_id AND thread_id IS NOT NULL)""",
+                (
+                    args.model_thread_id,
+                    wb.now(),
+                    args.scan_id,
+                    os.environ.get("CODEX_SECURITY_SCAN_DIR"),
+                ),
+            )
+    # Reload the owner so a competing draft must pass the check against the winner.
+    return wb.scan_context(connection, args.scan_id, model_thread_id=args.model_thread_id)
+
+
+def set_scan_thread(
+    connection: sqlite3.Connection, scan: sqlite3.Row, args: argparse.Namespace, timestamp: str
+) -> dict[str, Any]:
+    """Save a started thread without replacing a hosted draft's existing owner."""
+    # A hosted execution receipt identifies the session, which may differ from
+    # the model thread that already owns the draft.
+    statement = Path(__file__).resolve().parents[2] / "shared" / "workbench-bind-scan-thread.json"
+    with connection:
+        connection.execute(
+            "\n".join(json.loads(statement.read_text(encoding="utf-8"))),
+            {
+                "threadId": args.thread_id,
+                "timestamp": timestamp,
+                "timeBudgetStartedAt": getattr(args, "time_budget_started_at", None),
+                "scanId": scan["id"],
+            },
+        )
+        thread_id = connection.execute(
+            "SELECT continuation_thread_id FROM scans WHERE id = ?", (scan["id"],)
+        ).fetchone()[0]
+    return {"scanId": scan["id"], "threadId": thread_id}
 
 
 def require_tokenless_scan_owner(
