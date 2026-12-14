@@ -21,7 +21,8 @@ repository key.
 The [export helper](../../examples/apiiro/export.py) is part of the Codex
 Security source repository. It requests one category for one repository with
 `filters[RepositoryID]` and 1,000 risks per page, follows each `next` token and
-writes every page to one file. Run it from that repository's root and save the
+writes every page to one file as it arrives. It retries a page that is
+throttled, fails with a server error or times out. Run it from that repository's root and save the
 export in a private directory outside the source checkout:
 
 ```sh
@@ -123,6 +124,13 @@ exclusions:
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another
   repository key is rejected.
+- A file is read into memory as a whole. In a test with synthetic SAST risks, a
+  250 MB file of 32,000 risks was saved in 24 seconds with a peak of 5 GB of
+  memory, and a 380 MB file of 48,000 risks failed with `Invalid string length`.
+  `--format json` prints every finding, so it fails earlier than the default
+  output. For a larger export, split the array of pages into several files and
+  import each one with the same source key: a repeat import adds and updates
+  findings and removes none.
 - Locations have a file path and a start line only: no end line or columns.
   Apiiro reports no line for most OSS risks and for some secrets risks.
 - OSS findings have no package ecosystem. One finding covers every

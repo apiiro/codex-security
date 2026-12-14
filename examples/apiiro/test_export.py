@@ -60,6 +60,12 @@ class ExportTests(unittest.TestCase):
                 export("sast", REPOSITORY, self.output, self.request)
             self.assertFalse(self.output.exists())
 
+    def test_a_failed_page_removes_the_partial_export(self):
+        self.request.side_effect = [page("a", next_token="t"), TimeoutError("timed out")]
+        with self.assertRaises(TimeoutError):
+            export("sast", REPOSITORY, self.output, self.request)
+        self.assertFalse(self.output.exists())
+
     def test_existing_output_is_kept_and_nothing_is_requested(self):
         self.output.write_bytes(b"previous")
         with self.assertRaises(FileExistsError):
@@ -98,6 +104,33 @@ class ExportTests(unittest.TestCase):
                     headers={"Authorization": "Bearer example-token"},
                 )
                 connection.close.assert_called_once()
+
+    def test_throttled_failed_and_timed_out_requests_are_retried_with_backoff(self):
+        ready = Mock(status=200)
+        ready.read.return_value = b"ready"
+        sleep = Mock()
+        with patch("export.http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.side_effect = [
+                Mock(status=429),
+                TimeoutError("timed out"),
+                Mock(status=503),
+                ready,
+            ]
+            request = apiiro_request("https://apiiro.example.org", "example-token", sleep)
+            self.assertEqual(request("/rest-api/v2/risks/sast"), b"ready")
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8])
+            self.assertEqual(connect.return_value.close.call_count, 4)
+
+    def test_retries_stop_after_the_last_backoff_without_echoing_the_token(self):
+        sleep = Mock()
+        with patch("export.http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.return_value = Mock(status=503)
+            request = apiiro_request("https://apiiro.example.org", "example-token", sleep)
+            with self.assertRaisesRegex(ValueError, "503") as error:
+                request("/rest-api/v2/risks/sast")
+            self.assertNotIn("example-token", str(error.exception))
+            self.assertEqual(connect.return_value.request.call_count, 4)
+            self.assertEqual(sleep.call_count, 3)
 
 
 if __name__ == "__main__":

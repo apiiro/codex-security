@@ -4,6 +4,7 @@ import argparse
 import http.client
 import json
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -14,9 +15,11 @@ ENDPOINTS = {
 }
 # The risk endpoints return at most 1,000 risks per page.
 PAGE_SIZE = 1000
+# Seconds to wait before each retry of a throttled or failed page.
+RETRY_DELAYS = (2, 4, 8)
 
 
-def apiiro_request(base_url, token):
+def apiiro_request(base_url, token, sleep=time.sleep):
     origin = urlsplit(base_url)
     if origin.scheme != "https" or not origin.hostname or origin.path.strip("/"):
         raise ValueError("The Apiiro base URL must be an HTTPS origin such as https://HOST")
@@ -25,16 +28,23 @@ def apiiro_request(base_url, token):
         raise ValueError("The Apiiro API token must be a printable ASCII header value")
 
     def request(path):
-        # A fixed-origin HTTPSConnection does not follow redirects or forward the token.
-        connection = http.client.HTTPSConnection(origin.hostname, origin.port, timeout=60)
-        try:
-            connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
-            response = connection.getresponse()
-            if response.status != 200:
-                raise ValueError(f"Apiiro returned HTTP {response.status} for GET {path}")
-            return response.read()
-        finally:
-            connection.close()
+        for delay in (*RETRY_DELAYS, None):
+            # A fixed-origin HTTPSConnection does not follow redirects or forward the token.
+            connection = http.client.HTTPSConnection(origin.hostname, origin.port, timeout=60)
+            try:
+                connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+                response = connection.getresponse()
+                if response.status == 200:
+                    return response.read()
+                error = ValueError(f"Apiiro returned HTTP {response.status} for GET {path}")
+                retry = response.status == 429 or response.status >= 500
+            except TimeoutError as exc:
+                error, retry = exc, True
+            finally:
+                connection.close()
+            if not retry or delay is None:
+                raise error
+            sleep(delay)
 
     return request
 
@@ -42,24 +52,32 @@ def apiiro_request(base_url, token):
 def export(category, repository_id, output, request):
     if output.exists():
         raise FileExistsError(f"Export file already exists: {output}")
-    pages = []
-    token = None
-    while True:
-        query = {"filters[RepositoryID]": repository_id, "pageSize": PAGE_SIZE}
-        if token:
-            query["next"] = token
-        page = json.loads(request(f"{ENDPOINTS[category]}?{urlencode(query)}"))
-        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
-            raise ValueError("Apiiro did not return a page of risks")
-        pages.append(page)
-        token = page.get("next")
-        if not token:
-            break
-    payload = (json.dumps(pages, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     # The export holds security findings: create it readable by its owner only.
-    with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
-        file.write(payload)
-    return sum(len(page["items"]) for page in pages), len(pages)
+    descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    risks = pages = 0
+    token = None
+    try:
+        # Write each page as it arrives so a large export is never held in memory.
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            while True:
+                query = {"filters[RepositoryID]": repository_id, "pageSize": PAGE_SIZE}
+                if token:
+                    query["next"] = token
+                page = json.loads(request(f"{ENDPOINTS[category]}?{urlencode(query)}"))
+                if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                    raise ValueError("Apiiro did not return a page of risks")
+                file.write(",\n" if pages else "[\n")
+                file.write(json.dumps(page, ensure_ascii=False))
+                risks += len(page["items"])
+                pages += 1
+                token = page.get("next")
+                if not token:
+                    break
+            file.write("\n]\n")
+    except BaseException:
+        output.unlink()
+        raise
+    return risks, pages
 
 
 def main():
