@@ -358,6 +358,24 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
   await expect(
     fixture.prepare({ sourceRepositoryUrl: undefined }),
   ).rejects.toThrow(/source-repository-url/u);
+  // Saved findings are keyed by source key: it names the monitored repository.
+  for (const [sourceKey, accepted] of [
+    ["apiiro/example-project-develop", false],
+    [`apiiro/${source.sourceKey}`, true],
+  ] as const) {
+    await using other = await localReportFixture(
+      "apiiro.json",
+      { ...source, sourceKey },
+      { remote: repositoryUrl },
+    );
+    await other.writeJson([sast]);
+    const prepared = other.prepare();
+    if (accepted) await prepared;
+    else
+      await expect(prepared).rejects.toThrow(
+        /source key must end with the exported repository key/u,
+      );
+  }
   const { preview } = await fixture.prepare();
   const wrongId = structuredClone(preview);
   wrongId.findings[0]!.source_finding_id = "different-id";

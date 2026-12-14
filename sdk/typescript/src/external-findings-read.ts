@@ -84,7 +84,14 @@ export const LOCAL_ONLY_PROVIDERS = {
     name: "Apiiro",
     format: apiiroReportFormat,
     read: (path: string, url = "") => readApiiroFindings(path, url),
-    checkout: apiiroSourceRepository,
+    checkout: (
+      input: ExternalFindings,
+      declared: string | undefined,
+      references: readonly ExternalSourceRepository[],
+      _repository: string,
+      _signal: AbortSignal | undefined,
+      sourceKey: string,
+    ) => apiiroSourceRepository(input, declared, references, sourceKey),
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;

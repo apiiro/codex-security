@@ -4,6 +4,7 @@ import argparse
 import http.client
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -52,8 +53,9 @@ def apiiro_request(base_url, token, sleep=time.sleep):
 def export(category, repository_id, output, request):
     if output.exists():
         raise FileExistsError(f"Export file already exists: {output}")
-    # The export holds security findings: create it readable by its owner only.
-    descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # The export holds security findings: mkstemp creates the file readable by its owner only.
+    # Write beside the destination so an unfinished export never has the final name.
+    descriptor, partial = tempfile.mkstemp(dir=output.parent, prefix=f"{output.name}.")
     risks = pages = 0
     token = None
     try:
@@ -74,9 +76,10 @@ def export(category, repository_id, output, request):
                 if not token:
                     break
             file.write("\n]\n")
-    except BaseException:
-        output.unlink()
-        raise
+        # A hard link fails when the destination exists, so nothing is overwritten.
+        os.link(partial, output)
+    finally:
+        os.unlink(partial)
     return risks, pages
 
 

@@ -21,7 +21,8 @@ repository key.
 The [export helper](../../examples/apiiro/export.py) is part of the Codex
 Security source repository. It requests one category for one repository with
 `filters[RepositoryID]` and 1,000 risks per page, follows each `next` token and
-writes every page to one file as it arrives. It retries a page that is
+writes every page as it arrives to a temporary file beside the output, which
+gets its final name only when the export is complete. It retries a page that is
 throttled, fails with a server error or times out. Run it from that repository's root and save the
 export in a private directory outside the source checkout:
 
@@ -53,9 +54,11 @@ example of the accepted JSON.
 
 ## Identity and evidence
 
-Each record uses the Apiiro risk `id` within the source key. Reuse the same
-source key for later exports of that repository, and for its SAST, OSS and
-secrets files. A repeat import updates matching evidence; omitted risks remain
+Each record uses the Apiiro risk `id` within the source key. The source key
+must be the exported repository key or end with `/` and that key, such as
+`apiiro/$APIIRO_REPOSITORY_ID`, so two monitored branches never share one saved
+source. Reuse the same source key for later exports of that repository, and for
+its SAST, OSS and secrets files. A repeat import updates matching evidence; omitted risks remain
 stored. Duplicate risk IDs are excluded rather than choosing one row.
 
 | Apiiro risk | Finding kind | Mapped fields                                                                                                                                                                             |

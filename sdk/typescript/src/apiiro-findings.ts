@@ -315,11 +315,23 @@ export function apiiroSourceRepository(
   input: ExternalFindings,
   declared: string | undefined,
   references: readonly ExternalSourceRepository[],
+  sourceKey: string,
 ): ExternalSourceRepository {
   const url = declaredScannerRepositoryUrl(declared, "Apiiro", "local");
   if (input.report?.["format"] !== apiiroReportFormat)
     throw new CodexSecurityError(
       "Apiiro imports require a report from the apiiro reader.",
+    );
+  // Saved findings are keyed by source key and risk ID, so a source key shared
+  // by two monitored branches of one clone URL would mix their risks.
+  const repositoryKey = text(input.report["repositoryKey"]);
+  if (
+    repositoryKey &&
+    sourceKey !== repositoryKey &&
+    !sourceKey.endsWith(`/${repositoryKey}`)
+  )
+    throw new CodexSecurityError(
+      "The Apiiro source key must end with the exported repository key, such as apiiro/REPOSITORY_KEY.",
     );
   const sameRepository = (claim: unknown) =>
     repositoryUrlKey(declaredScannerRepositoryUrl(claim, "Apiiro", "local")) ===

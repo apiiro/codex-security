@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,7 +65,29 @@ class ExportTests(unittest.TestCase):
         self.request.side_effect = [page("a", next_token="t"), TimeoutError("timed out")]
         with self.assertRaises(TimeoutError):
             export("sast", REPOSITORY, self.output, self.request)
-        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_the_final_path_appears_only_when_the_export_is_complete(self):
+        def respond(_path):
+            self.assertFalse(self.output.exists())
+            return page("a")
+
+        self.request.side_effect = respond
+        export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        if os.name == "posix":
+            self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+
+    def test_an_export_created_during_the_run_is_not_overwritten(self):
+        def respond(_path):
+            self.output.write_bytes(b"previous")
+            return page("a")
+
+        self.request.side_effect = respond
+        with self.assertRaises(FileExistsError):
+            export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
 
     def test_existing_output_is_kept_and_nothing_is_requested(self):
         self.output.write_bytes(b"previous")
