@@ -109,7 +109,8 @@ skipped false positives under `report.skippedFalsePositiveIds`:
 A risk that was imported earlier and that Apiiro later marks `FalsePositive` is
 updated by the next import, so its stored scanner verdict becomes
 `FalsePositive`. It stays stored and is not counted as skipped. To find saved
-risks, the import and its preview read the findings saved for the checkout.
+risks, the import and its preview ask the local store which of the false
+positives in the file are already saved under the source key.
 
 The preview lists these risks as `Excluded`, each with its reason. A saved
 import stores the remaining findings and exits with status 1 when the report has

@@ -315,13 +315,15 @@ export async function readApiiroFindings(
  */
 export async function apiiroSavedFalsePositives<T extends ExternalFindings>(
   input: T,
-  savedIds: () => Promise<ReadonlySet<string>>,
+  savedIds: (sourceFindingIds: string[]) => Promise<ReadonlySet<string>>,
 ): Promise<T> {
   const falsePositives = input.findings.filter(
     ({ evidence }) => evidence.details?.scanner_verdict === "FalsePositive",
   );
   if (!falsePositives.length) return input;
-  const saved = await savedIds();
+  const saved = await savedIds(
+    falsePositives.map((row) => row.source_finding_id),
+  );
   const hidden = new Set(
     falsePositives.filter((row) => !saved.has(row.source_finding_id)),
   );
