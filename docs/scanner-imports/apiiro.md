@@ -45,8 +45,9 @@ codex-security publish findings "$report_dir/apiiro-sast.json" \
   --source-key "apiiro/$APIIRO_REPOSITORY_ID" --dry-run --format json
 ```
 
-Review the repository, source key, findings and exclusions. Remove `--dry-run`
-to save, then run
+Review the repository, source key, findings and exclusions. Replace `--dry-run`
+with `--yes` to save: without `--yes` the CLI asks for confirmation, and exits
+with status 2 when it cannot ask, such as in a script. Then run
 `codex-security findings imported "$TARGET_CHECKOUT" --format json` to read
 back the stored evidence. No Apiiro credentials are needed to import a saved
 file. See the [synthetic export](../../examples/apiiro/findings.json) for an
