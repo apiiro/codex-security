@@ -25,6 +25,7 @@ import {
 import {
   readApiiroFindings,
   apiiroReportFormat,
+  apiiroSavedFalsePositives,
   apiiroSourceRepository,
 } from "./apiiro-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
@@ -92,6 +93,7 @@ export const LOCAL_ONLY_PROVIDERS = {
       _signal: AbortSignal | undefined,
       sourceKey: string,
     ) => apiiroSourceRepository(input, declared, references, sourceKey),
+    savedOnly: apiiroSavedFalsePositives,
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;

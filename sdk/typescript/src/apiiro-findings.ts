@@ -60,14 +60,13 @@ function retainedRisk(risk: Risk): Risk {
 }
 
 /**
- * AI-triaged false positives, OSS license risks and OSS risks without a
- * vulnerability are left out of the import instead of being reported as
- * exclusions. The report counts them by reason; malicious packages, which have
- * a malware list and no vulnerability, are counted apart.
+ * OSS license risks and OSS risks without a vulnerability are left out of the
+ * import instead of being reported as exclusions. The report counts them by
+ * reason; malicious packages, which have a malware list and no vulnerability,
+ * are counted apart.
  */
 function skipReason(risk: Risk) {
-  if (risk["dependencyName"] === undefined)
-    return risk["triageResult"] === "FalsePositive" ? "false_positives" : null;
+  if (risk["dependencyName"] === undefined) return null;
   if (risk["riskCategory"] === "OSS licenses") return "license_risks";
   if (Array.isArray(risk["vulnerabilities"]) && risk["vulnerabilities"].length)
     return null;
@@ -268,8 +267,6 @@ export async function readApiiroFindings(
     malicious_packages: 0,
     without_vulnerabilities: 0,
   };
-  // A risk imported earlier keeps its stored verdict; the IDs let users find it.
-  const skippedFalsePositiveIds: string[] = [];
   const exported = reportRisks(await readScannerJson(path)).map((risk) =>
     record(risk, "Apiiro risk"),
   );
@@ -292,8 +289,6 @@ export async function readApiiroFindings(
   const risks = exported.filter((risk) => {
     const reason = skipReason(risk);
     if (reason) skipped[reason] += 1;
-    const id = text(risk["id"]);
-    if (reason === "false_positives" && id) skippedFalsePositiveIds.push(id);
     return !reason;
   });
   return normalizeRecords(
@@ -307,10 +302,48 @@ export async function readApiiroFindings(
         repositoryUrl,
         repositoryKey,
         skipped,
-        skippedFalsePositiveIds,
+        skippedFalsePositiveIds: [],
       },
     },
   );
+}
+
+/**
+ * AI-triaged false positives stay out of a local import unless the risk is
+ * already saved: a saved risk is updated, so it does not keep a stale verdict.
+ * The report counts the ones left out and lists their IDs.
+ */
+export async function apiiroSavedFalsePositives<T extends ExternalFindings>(
+  input: T,
+  savedIds: () => Promise<ReadonlySet<string>>,
+): Promise<T> {
+  const falsePositives = input.findings.filter(
+    ({ evidence }) => evidence.details?.scanner_verdict === "FalsePositive",
+  );
+  if (!falsePositives.length) return input;
+  const saved = await savedIds();
+  const hidden = new Set(
+    falsePositives.filter((row) => !saved.has(row.source_finding_id)),
+  );
+  if (!hidden.size) return input;
+  const skipped = asRecord(input.report?.["skipped"]);
+  return {
+    ...input,
+    read: input.read - hidden.size,
+    findings: input.findings.filter((row) => !hidden.has(row)),
+    report: {
+      ...input.report,
+      skipped: {
+        ...skipped,
+        false_positives:
+          Number(skipped?.["false_positives"] ?? 0) + hidden.size,
+      },
+      skippedFalsePositiveIds: [
+        ...strings(input.report?.["skippedFalsePositiveIds"]),
+        ...[...hidden].map((row) => row.source_finding_id),
+      ],
+    },
+  };
 }
 
 /** Keep normalized reimports bound to their native risk and declared repository. */

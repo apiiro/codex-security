@@ -96,17 +96,19 @@ counts them under `report.skipped` as `false_positives`, `license_risks`,
 `malicious_packages` and `without_vulnerabilities`, and lists the IDs of the
 skipped false positives under `report.skippedFalsePositiveIds`:
 
-- SAST risks that Apiiro AI triage marked `FalsePositive`. Risks marked
-  `TruePositive`, `NeedsManualReview` or `Skipped`, and risks with no triage
-  result, are imported.
+- SAST risks that Apiiro AI triage marked `FalsePositive`, unless the risk is
+  already saved under the same source key. Risks marked `TruePositive`,
+  `NeedsManualReview` or `Skipped`, and risks with no triage result, are
+  imported.
 - OSS license risks.
 - OSS risks without a vulnerability, such as malicious-package and
   package-health risks. Malicious-package risks, which carry a malware list, are
   counted as `malicious_packages`.
 
-A risk that was imported earlier and that Apiiro later marks `FalsePositive`
-stays stored with its earlier verdict, because a repeat import only updates the
-risks it reads. Use `report.skippedFalsePositiveIds` to find those findings.
+A risk that was imported earlier and that Apiiro later marks `FalsePositive` is
+updated by the next import, so its stored scanner verdict becomes
+`FalsePositive`. It stays stored and is not counted as skipped. To find saved
+risks, the import and its preview read the findings saved for the checkout.
 
 The preview lists these risks as `Excluded`, each with its reason. A saved
 import stores the remaining findings and exits with status 1 when the report has
@@ -121,8 +123,8 @@ exclusions:
 - Local import only. Cloud publication is not supported.
 - SAST, OSS and secrets risks only. Infrastructure-as-code and other risk
   categories are not imported.
-- AI-triaged false positives are left out and only counted in the JSON output;
-  there is no option to include them.
+- AI-triaged false positives that are not saved yet are left out and only
+  counted in the JSON output; there is no option to include them.
 - OSS and secrets risks have no AI triage result.
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another

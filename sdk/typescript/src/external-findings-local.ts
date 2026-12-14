@@ -1030,7 +1030,32 @@ export async function prepareLocalImport(
         );
     }
     return preparedLocalStorage(
-      current,
+      "savedOnly" in local
+        ? await local.savedOnly(current, async () => {
+            // Saved findings are keyed by provider, source key and finding ID.
+            const result = await abortable(
+              () =>
+                (dependencies.runWorkbench ?? runWorkbench)(
+                  context.options,
+                  ["read-external-findings"],
+                  JSON.stringify({ repository: context.repository }),
+                ),
+              dependencies.signal,
+            );
+            const saved = result[
+              "findings"
+            ] as unknown as StoredExternalFinding[];
+            return new Set(
+              saved
+                .filter(
+                  (row) =>
+                    row.provider === provider &&
+                    row.sourceKey === options.sourceKey,
+                )
+                .map((row) => row.sourceFindingId),
+            );
+          })
+        : current,
       options,
       context,
       dependencies,

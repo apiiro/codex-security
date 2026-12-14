@@ -43,11 +43,13 @@ async function read(report: unknown) {
   return await readApiiroFindings(fixture.file, repositoryUrl);
 }
 
-test("Apiiro reads every page and leaves out AI false positives and license risks", async () => {
+test("Apiiro reads every page and leaves out license risks", async () => {
   const result = await read(examplePages);
-  expect(result.read).toBe(4);
+  expect(result.read).toBe(5);
   expect(result.findings.map((row) => row.source_finding_id)).toEqual(
-    [sast, thirdParty, oss, secret].map((risk) => risk["id"] as string),
+    [sast, falsePositive, thirdParty, oss, secret].map(
+      (risk) => risk["id"] as string,
+    ),
   );
   expect(result.excluded).toEqual([]);
   expect(falsePositive["triageResult"]).toBe("FalsePositive");
@@ -57,12 +59,12 @@ test("Apiiro reads every page and leaves out AI false positives and license risk
     repositoryUrl,
     repositoryKey: "example-project-main",
     skipped: {
-      false_positives: 1,
+      false_positives: 0,
       license_risks: 1,
       malicious_packages: 0,
       without_vulnerabilities: 0,
     },
-    skippedFalsePositiveIds: [falsePositive["id"] as string],
+    skippedFalsePositiveIds: [],
   });
 });
 
@@ -117,7 +119,7 @@ test("Apiiro maps SAST risks and labels third-party scanners", async () => {
   });
 });
 
-test("Apiiro keeps every AI triage result except false positives", async () => {
+test("Apiiro reads every AI triage result", async () => {
   const { triageResult: _, ...untriaged } = sast;
   const result = await read([
     { ...untriaged, id: "untriaged" },
@@ -135,8 +137,9 @@ test("Apiiro keeps every AI triage result except false positives", async () => {
     ["TruePositive", "TruePositive"],
     ["Skipped", "Skipped"],
     ["NeedsManualReview", "NeedsManualReview"],
+    ["FalsePositive", "FalsePositive"],
   ]);
-  expect(result.read).toBe(4);
+  expect(result.read).toBe(5);
   expect(result.excluded).toEqual([]);
 });
 
@@ -356,6 +359,29 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   expect((await updateStoredFinding(fixture, saved)).evidence.severity).toBe(
     "medium",
   );
+
+  // A saved risk that Apiiro later marks FalsePositive is updated; a false
+  // positive that was never saved stays out.
+  await fixture.writeJson([
+    { ...sast, triageResult: "FalsePositive" },
+    falsePositive,
+  ]);
+  const prepared = await fixture.prepare();
+  expect(prepared.preview.read).toBe(1);
+  expect(prepared.preview.report).toMatchObject({
+    skipped: { false_positives: 1 },
+    skippedFalsePositiveIds: [falsePositive["id"]],
+  });
+  expect((await prepared.import()).counts).toEqual({
+    created: 0,
+    updated: 1,
+    unchanged: 0,
+  });
+  const records = await fixture.read();
+  expect(records.map((row) => row.sourceFindingId)).toEqual([
+    sast["id"] as string,
+  ]);
+  expect(records[0]!.evidence.details?.scanner_verdict).toBe("FalsePositive");
 });
 
 test("Apiiro verifies the declared checkout for reports and normalized replay", async () => {
