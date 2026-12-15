@@ -1012,6 +1012,7 @@ export async function prepareLocalImport(
       references,
       context.repository,
       dependencies.signal,
+      options.sourceKey,
     );
     let bound = false;
     if (source) {
@@ -1029,7 +1030,51 @@ export async function prepareLocalImport(
         );
     }
     return preparedLocalStorage(
-      current,
+      "savedOnly" in local
+        ? await local.savedOnly(current, async (sourceFindingIds) => {
+            // Ask only whether these IDs are saved for this source, in batches,
+            // so the answer does not grow with the local store.
+            const saved = new Set<string>();
+            for (
+              let start = 0;
+              start < sourceFindingIds.length;
+              start += 1000
+            ) {
+              const batch = sourceFindingIds.slice(start, start + 1000);
+              const result = await abortable(
+                () =>
+                  (dependencies.runWorkbench ?? runWorkbench)(
+                    context.options,
+                    ["read-external-findings"],
+                    JSON.stringify({
+                      repository: context.repository,
+                      saved: {
+                        provider,
+                        sourceKey: options.sourceKey,
+                        sourceFindingIds: batch,
+                      },
+                    }),
+                  ),
+                dependencies.signal,
+              );
+              // An explicitly selected older plugin returns every saved finding.
+              const rows = result["findings"] as
+                StoredExternalFinding[] | undefined;
+              for (const id of (result["sourceFindingIds"] as
+                string[] | undefined) ??
+                rows
+                  ?.filter(
+                    (row) =>
+                      row.provider === provider &&
+                      row.sourceKey === options.sourceKey,
+                  )
+                  .map((row) => row.sourceFindingId) ??
+                [])
+                saved.add(id);
+            }
+            return saved;
+          })
+        : current,
       options,
       context,
       dependencies,

@@ -11,8 +11,14 @@ import type * as External from "../src/workbench/external-findings.ts";
 import type * as Publications from "../src/workbench/external-finding-publications.ts";
 import type * as Migrations from "../src/workbench/migrations.ts";
 
-const { storeExternalFindings, listExternalFindings, listExternalImports } =
-  (await importSource("src/workbench/external-findings.ts")) as typeof External;
+const {
+  storeExternalFindings,
+  listExternalFindings,
+  listExternalImports,
+  savedExternalFindingIds,
+} = (await importSource(
+  "src/workbench/external-findings.ts",
+)) as typeof External;
 const { applyMigrations } = (await importSource(
   "src/workbench/migrations.ts",
 )) as typeof Migrations;
@@ -296,6 +302,25 @@ test("repository, provider and source namespaces keep distinct finding identitie
     listExternalFindings(database, { repository, id: stored[1].id }).findings,
     [],
   );
+  // The existence check is scoped to one source and returns no evidence.
+  const sourceFindingId = stored[0].sourceFindingId;
+  const saved = (source: Partial<typeof input>) =>
+    savedExternalFindingIds(database, {
+      repository: source.repository ?? repository,
+      saved: {
+        provider: source.provider ?? input.provider,
+        sourceKey: source.sourceKey ?? input.sourceKey,
+        sourceFindingIds: [sourceFindingId, "not-saved"],
+      },
+    });
+  for (const source of [{}, ...inputs.slice(1)])
+    assert.deepEqual(saved(source), { sourceFindingIds: [sourceFindingId] });
+  for (const source of [
+    { repository: join(repository, "missing") },
+    { provider: "missing-scanner" },
+    { sourceKey: "project-three" },
+  ])
+    assert.deepEqual(saved(source), { sourceFindingIds: [] });
 });
 
 test("reordering a scope's repository bindings keeps the same revision", (t) => {

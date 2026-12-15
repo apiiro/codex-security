@@ -14,6 +14,7 @@ import {
 import { workflowReview, type ReviewRequest } from "./workflow-review";
 import {
   listExternalFindings,
+  savedExternalFindingIds,
   listExternalImports,
   storeExternalFindings,
   type ExternalFindingSelection,
@@ -117,10 +118,12 @@ export async function workbenchCommand(
     if (command === "finding-workflow-review")
       return workflowReview(database, payload as ReviewRequest);
     if (command === "read-external-findings")
-      return listExternalFindings(
-        database,
-        payload as ExternalFindingSelection,
-      );
+      return (payload as ExternalFindingSelection)?.saved === undefined
+        ? listExternalFindings(database, payload as ExternalFindingSelection)
+        : savedExternalFindingIds(
+            database,
+            payload as ExternalFindingSelection,
+          );
     if (command === "list-external-imports")
       return listExternalImports(database, payload as { repository: string });
     if (command === "record-external-finding-publications")
