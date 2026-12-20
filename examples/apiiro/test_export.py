@@ -67,6 +67,16 @@ class ExportTests(unittest.TestCase):
             export("sast", REPOSITORY, self.output, self.request)
         self.assertEqual(list(self.output.parent.iterdir()), [])
 
+    def test_a_repeated_cursor_stops_the_export_and_removes_the_partial_file(self):
+        for tokens in (["t", "t"], ["a", "b", "a"]):
+            with self.subTest(tokens=tokens):
+                self.request.reset_mock()
+                self.request.side_effect = [page("x", next_token=token) for token in tokens]
+                with self.assertRaisesRegex(ValueError, "repeated a cursor"):
+                    export("sast", REPOSITORY, self.output, self.request)
+                self.assertEqual(self.request.call_count, len(tokens))
+                self.assertEqual(list(self.output.parent.iterdir()), [])
+
     def test_the_final_path_appears_only_when_the_export_is_complete(self):
         def respond(_path):
             self.assertFalse(self.output.exists())
@@ -97,8 +107,36 @@ class ExportTests(unittest.TestCase):
         self.request.assert_not_called()
 
     def test_invalid_origin_or_token_is_rejected_without_echoing_the_token(self):
-        for url in ("http://apiiro.example.org", "https://apiiro.example.org/path", "apiiro"):
-            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "HTTPS origin"):
+        for url in (
+            "http://apiiro.example.org",
+            "https://apiiro.example.org/path",
+            "apiiro",
+            "https://apiiro.example.org@other.example.org",
+            "https://user:password@apiiro.example.org",
+            "https://apiiro.example.org\uff20other.example.org",
+            "https://apiiro.example.org?query=1",
+            "https://apiiro.example.org?",
+            "https://apiiro.example.org#fragment",
+            "https://apiiro.example.org:port",
+            "https://apiiro.example.org:65536",
+            "https://apiiro.example.org:0",
+            "https://",
+        ):
+            with (
+                self.subTest(url=url),
+                patch("export.http.client.HTTPSConnection") as connect,
+                self.assertRaisesRegex(ValueError, "HTTPS origin"),
+            ):
+                try:
+                    apiiro_request(url, "example-token")
+                finally:
+                    connect.assert_not_called()
+        for url in (
+            "https://apiiro.example.org/",
+            "https://apiiro.example.org:8443",
+            "https://[::1]",
+        ):
+            with self.subTest(url=url):
                 apiiro_request(url, "example-token")
         with self.assertRaises(ValueError) as error:
             apiiro_request("https://apiiro.example.org", "synthetic-private\r\nnext-header")

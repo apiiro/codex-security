@@ -15,6 +15,7 @@ import {
   record,
   relativePath,
   requiredText,
+  scannerPrimaryUrl,
   scannerSeverity,
   strings,
   text,
@@ -25,50 +26,82 @@ export const apiiroReportFormat = "apiiro-risks/v1";
 
 type Risk = Record<string, unknown>;
 
-/** A saved page, the pages of one export, or the risks themselves. */
-function reportRisks(input: unknown): unknown[] {
-  if (Array.isArray(input))
-    return input.flatMap((entry) =>
-      isRecord(entry) && entry["items"] !== undefined
-        ? array(entry["items"], "Apiiro risks page")
-        : [entry],
-    );
-  const page = record(input, "Apiiro report");
-  if (page["items"] === undefined)
+/**
+ * A saved page, the pages of one export, or the risks themselves. A last page
+ * that names a next page means the file does not hold the whole export.
+ */
+function reportRisks(input: unknown): { risks: unknown[]; hasNext: boolean } {
+  const pages = Array.isArray(input) ? input : [input];
+  const isPage = (entry: unknown): entry is Risk =>
+    isRecord(entry) && entry["items"] !== undefined;
+  if (!Array.isArray(input) && !isPage(record(input, "Apiiro report")))
     throw new CodexSecurityError(
       "Expected Apiiro risks JSON: a page with items, an array of pages, or an array of risks.",
     );
-  return array(page["items"], "Apiiro risks");
+  const last = pages.at(-1);
+  return {
+    risks: pages.flatMap((entry) =>
+      isPage(entry) ? array(entry["items"], "Apiiro risks page") : [entry],
+    ),
+    hasNext: isPage(last) && text(last["next"]) !== null,
+  };
 }
 
 function riskRepository(risk: Risk) {
   return asRecord(asRecord(risk["entity"])?.["details"]);
 }
 
+const censoredFields = ["appearances", "changeLog"];
+
 /**
  * Secret previews stay in Apiiro: retain the record without its censored lines
  * and without the digest of the secret value.
  */
 function retainedRisk(risk: Risk): Risk {
-  const copy = structuredClone(risk);
+  // Copy only the objects that lose a field; the rest of the risk is shared.
+  const copy = { ...risk };
   delete copy["previewLines"];
   delete copy["secretDigest"];
-  for (const field of ["appearances", "changeLog"])
-    for (const entry of Array.isArray(copy[field]) ? copy[field] : [])
-      if (isRecord(entry)) delete entry["censoredLines"];
+  for (const field of censoredFields)
+    if (Array.isArray(copy[field]))
+      copy[field] = copy[field].map((entry: unknown) => {
+        if (!isRecord(entry) || !("censoredLines" in entry)) return entry;
+        const rest = { ...entry };
+        delete rest["censoredLines"];
+        return rest;
+      });
   return copy;
+}
+
+function hasSecretPreview(risk: Risk) {
+  return (
+    "previewLines" in risk ||
+    "secretDigest" in risk ||
+    censoredFields.some(
+      (field) =>
+        Array.isArray(risk[field]) &&
+        risk[field].some(
+          (entry: unknown) => isRecord(entry) && "censoredLines" in entry,
+        ),
+    )
+  );
 }
 
 /**
  * OSS license risks and OSS risks without a vulnerability are left out of the
  * import instead of being reported as exclusions. The report counts them by
  * reason; malicious packages, which have a malware list and no vulnerability,
- * are counted apart.
+ * are counted apart. Vulnerabilities that are not a list are not an empty
+ * list: that risk is read and excluded with the reason.
  */
 function skipReason(risk: Risk) {
   if (risk["dependencyName"] === undefined) return null;
   if (risk["riskCategory"] === "OSS licenses") return "license_risks";
-  if (Array.isArray(risk["vulnerabilities"]) && risk["vulnerabilities"].length)
+  const vulnerabilities = risk["vulnerabilities"];
+  if (
+    vulnerabilities != null &&
+    (!Array.isArray(vulnerabilities) || vulnerabilities.length)
+  )
     return null;
   return Array.isArray(risk["malware"]) && risk["malware"].length
     ? "malicious_packages"
@@ -86,6 +119,14 @@ function weaknessId(value: string, exact = false) {
     .toUpperCase();
 }
 
+/** Only SAST risks carry an AI triage result. */
+function sastVerdict(risk: Risk) {
+  return risk["secretType"] === undefined &&
+    risk["dependencyName"] === undefined
+    ? text(risk["triageResult"])
+    : null;
+}
+
 function sastEvidence(risk: Risk) {
   return {
     // The issue title is nullable; ruleName is the policy that raised the risk.
@@ -96,7 +137,7 @@ function sastEvidence(risk: Risk) {
     description: text(risk["description"]),
     details: {
       kind: "sast",
-      scanner_verdict: text(risk["triageResult"]),
+      scanner_verdict: sastVerdict(risk),
       weakness_ids: unique(
         strings(risk["cweIdentifiers"]).flatMap(
           (value) => weaknessId(value) ?? [],
@@ -221,7 +262,7 @@ function riskEvidence(risk: Risk) {
   return validateExternalEvidence(
     {
       severity: scannerSeverity(text(risk["riskLevel"])?.toLowerCase()),
-      url: text(risk["apiiroRiskUrl"]),
+      url: scannerPrimaryUrl(risk["apiiroRiskUrl"], "Apiiro"),
       // Apiiro reports line 0 when it has no line for the risk.
       locations: path
         ? [
@@ -267,9 +308,8 @@ export async function readApiiroFindings(
     malicious_packages: 0,
     without_vulnerabilities: 0,
   };
-  const exported = reportRisks(await readScannerJson(path)).map((risk) =>
-    record(risk, "Apiiro risk"),
-  );
+  const { risks: rows, hasNext } = reportRisks(await readScannerJson(path));
+  const exported = rows.map((risk) => record(risk, "Apiiro risk"));
   // Apiiro keeps one repository key per monitored branch of a clone URL.
   const keys = new Set<string>();
   for (const risk of exported) {
@@ -303,9 +343,43 @@ export async function readApiiroFindings(
         repositoryKey,
         skipped,
         skippedFalsePositiveIds: [],
+        lastPageHasNext: hasNext,
       },
     },
   );
+}
+
+const skippedLabels = {
+  false_positives: ["AI-triaged false positive", "AI-triaged false positives"],
+  license_risks: ["OSS license risk", "OSS license risks"],
+  malicious_packages: [
+    "malicious package with no vulnerability",
+    "malicious packages with no vulnerability",
+  ],
+  without_vulnerabilities: [
+    "OSS risk with no vulnerability",
+    "OSS risks with no vulnerability",
+  ],
+};
+
+/** What the terminal summary says about risks left out and pages not supplied. */
+export function apiiroReportNotes(report: ExternalFindings["report"]) {
+  if (report?.["format"] !== apiiroReportFormat) return [];
+  const skipped = asRecord(report["skipped"]);
+  const counts = Object.entries(skippedLabels).flatMap(
+    ([reason, [one, many]]) => {
+      const count = Number(skipped?.[reason] ?? 0);
+      return count ? `${count} ${count === 1 ? one : many}` : [];
+    },
+  );
+  return [
+    ...(counts.length ? [`Left out: ${counts.join(", ")}`] : []),
+    ...(report["lastPageHasNext"] === true
+      ? [
+          "Warning: the last Apiiro page names a next page, so this file is not the whole export. Import the remaining pages with the same source key.",
+        ]
+      : []),
+  ];
 }
 
 /**
@@ -397,9 +471,14 @@ export function apiiroSourceRepository(
       throw new CodexSecurityError(
         "Apiiro findings must retain their native identity and repository.",
       );
-    if (JSON.stringify(retainedRisk(risk)) !== JSON.stringify(risk))
+    if (hasSecretPreview(risk))
       throw new CodexSecurityError(
         "Apiiro findings must not retain secret previews, censored lines or digests.",
+      );
+    // A hidden false positive is chosen by this verdict, so it follows the risk.
+    if ((evidence.details?.scanner_verdict ?? null) !== sastVerdict(risk))
+      throw new CodexSecurityError(
+        "Apiiro findings must keep the triage result of their retained risk.",
       );
   }
   return { url };

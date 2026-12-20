@@ -16,14 +16,18 @@ repositories API, as described in the
 [Apiiro API reference](https://docs.apiiro.com/api). Apiiro keeps one key per
 monitored branch. Set `APIIRO_BASE_URL` to the HTTPS origin of your Apiiro
 environment, `APIIRO_API_TOKEN` to the token and `APIIRO_REPOSITORY_ID` to the
-repository key.
+repository key. The origin is `https://HOST` or `https://HOST:PORT`: a value
+with a user name, a path, a query or a fragment is rejected before any request
+is sent.
 
 The [export helper](../../examples/apiiro/export.py) is part of the Codex
 Security source repository. It requests one category for one repository with
 `filters[RepositoryID]` and 1,000 risks per page, follows each `next` token and
 writes every page as it arrives to a temporary file beside the output, which
 gets its final name only when the export is complete. It retries a page that is
-throttled, fails with a server error or times out. Run it from that repository's root and save the
+throttled, fails with a server error or times out. If Apiiro returns a `next`
+token that it already returned, the helper stops with an error and removes the
+temporary file. Run it from that repository's root and save the
 export in a private directory outside the source checkout:
 
 ```sh
@@ -92,8 +96,9 @@ start as `not_assessed`.
 ## Skipped and excluded risks
 
 The reader leaves these risks out of the import. They are not counted as `Read`
-or `Excluded` and do not change the exit status. The `--format json` output
-counts them under `report.skipped` as `false_positives`, `license_risks`,
+or `Excluded` and do not change the exit status. The terminal summary counts
+them by reason on a `Left out:` line, also when no finding remains. The
+`--format json` output counts them under `report.skipped` as `false_positives`, `license_risks`,
 `malicious_packages` and `without_vulnerabilities`, and lists the IDs of the
 skipped false positives under `report.skippedFalsePositiveIds`:
 
@@ -118,7 +123,17 @@ exclusions:
 
 - Risks without a repository URL or a repository key.
 - Risks that are not SAST, OSS or secrets risks.
+- OSS risks whose `vulnerabilities` value is not a list.
+- Risks whose Apiiro link is not a valid URL. A risk without a link is imported.
 - Risks with a duplicate ID.
+
+## Incomplete exports
+
+A page names the page that follows it in `next`. When the last page in the file
+names a next page, the file is not the whole export: the terminal summary
+prints a warning and the `--format json` output sets `report.lastPageHasNext`
+to `true`. The risks in the file are still imported, so a part of an export, or
+one file of a split export, can be imported on purpose.
 
 ## Known limitations
 
@@ -126,7 +141,7 @@ exclusions:
 - SAST, OSS and secrets risks only. Infrastructure-as-code and other risk
   categories are not imported.
 - AI-triaged false positives that are not saved yet are left out and only
-  counted in the JSON output; there is no option to include them.
+  counted; there is no option to include them.
 - OSS and secrets risks have no AI triage result.
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another

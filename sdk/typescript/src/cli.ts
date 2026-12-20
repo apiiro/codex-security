@@ -146,6 +146,7 @@ import {
   type ScanOptions,
   type ScanPreflight,
 } from "./api.js";
+import { apiiroReportNotes } from "./apiiro-findings.js";
 import {
   accountStatus,
   isChatGPTLogin,
@@ -4692,6 +4693,8 @@ export async function main(
                 writeDiagnostic(
                   `Local repository: ${diagnosticValue(preview.repository)}\nSource: ${preview.source.provider} / ${diagnosticValue(preview.source.source_key)}\nRead: ${preview.read}  Ready: ${preview.findings.length}  Excluded: ${preview.excluded.length}\n`,
                 );
+                for (const note of apiiroReportNotes(preview.report))
+                  writeDiagnostic(`${note}\n`);
                 showExclusions(preview.excluded);
                 for (const finding of preview.findings.slice(0, 5))
                   writeDiagnostic(

@@ -21,8 +21,22 @@ RETRY_DELAYS = (2, 4, 8)
 
 
 def apiiro_request(base_url, token, sleep=time.sleep):
-    origin = urlsplit(base_url)
-    if origin.scheme != "https" or not origin.hostname or origin.path.strip("/"):
+    # The token goes to this host: accept only https://HOST or https://HOST:PORT.
+    try:
+        origin = urlsplit(base_url)
+        host, port = origin.hostname, origin.port
+        bare = (
+            origin.scheme == "https"
+            and host
+            and port != 0
+            and "@" not in origin.netloc
+            and not origin.path.strip("/")
+            and "?" not in base_url
+            and "#" not in base_url
+        )
+    except ValueError:
+        bare = False
+    if not bare:
         raise ValueError("The Apiiro base URL must be an HTTPS origin such as https://HOST")
     # http.client includes malformed header values in its exception messages.
     if not token.isascii() or not token.isprintable():
@@ -31,7 +45,7 @@ def apiiro_request(base_url, token, sleep=time.sleep):
     def request(path):
         for delay in (*RETRY_DELAYS, None):
             # A fixed-origin HTTPSConnection does not follow redirects or forward the token.
-            connection = http.client.HTTPSConnection(origin.hostname, origin.port, timeout=60)
+            connection = http.client.HTTPSConnection(host, port, timeout=60)
             try:
                 connection.request("GET", path, headers={"Authorization": f"Bearer {token}"})
                 response = connection.getresponse()
@@ -58,6 +72,7 @@ def export(category, repository_id, output, request):
     descriptor, partial = tempfile.mkstemp(dir=output.parent, prefix=f"{output.name}.")
     risks = pages = 0
     token = None
+    seen = set()
     try:
         # Write each page as it arrives so a large export is never held in memory.
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -75,6 +90,10 @@ def export(category, repository_id, output, request):
                 token = page.get("next")
                 if not token:
                     break
+                # A cursor that comes back would repeat the same pages forever.
+                if token in seen:
+                    raise ValueError("Apiiro pagination repeated a cursor")
+                seen.add(token)
             file.write("\n]\n")
         # A hard link fails when the destination exists, so nothing is overwritten.
         os.link(partial, output)

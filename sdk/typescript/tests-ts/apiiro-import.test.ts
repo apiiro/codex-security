@@ -1,6 +1,9 @@
 import { expect, mock, test } from "bun:test";
 import examplePages from "../../../examples/apiiro/findings.json";
-import { readApiiroFindings } from "../src/apiiro-findings.js";
+import {
+  apiiroReportNotes,
+  readApiiroFindings,
+} from "../src/apiiro-findings.js";
 import { main } from "../src/cli.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
@@ -65,6 +68,7 @@ test("Apiiro reads every page and leaves out license risks", async () => {
       without_vulnerabilities: 0,
     },
     skippedFalsePositiveIds: [],
+    lastPageHasNext: false,
   });
 });
 
@@ -82,6 +86,88 @@ test("Apiiro accepts one page, an array of pages and an array of risks", async (
   }
   for (const report of [{ error: "HTTP 401" }, { items: "none" }, [1]])
     await expect(read(report)).rejects.toThrow(/Apiiro/u);
+});
+
+test("Apiiro reports a last page that names a next page", async () => {
+  for (const [report, lastPageHasNext] of [
+    // One page of a longer export.
+    [{ items: [sast], next: "token" }, true],
+    [
+      [
+        { items: [sast], next: "token" },
+        { items: [oss], next: "token-2" },
+      ],
+      true,
+    ],
+    // Every page of an export.
+    [
+      [
+        { items: [sast], next: "token" },
+        { items: [oss], next: null },
+      ],
+      false,
+    ],
+    [{ items: [sast, oss] }, false],
+    // Risks picked by hand carry no page.
+    [[sast], false],
+  ] as const) {
+    const result = await read(report);
+    expect(result.report).toMatchObject({ lastPageHasNext });
+    // A part of an export is still imported.
+    expect(result.findings[0]!.source_finding_id).toBe(sast["id"] as string);
+    expect(apiiroReportNotes(result.report).join("\n")).toInclude(
+      lastPageHasNext ? "not the whole export" : "",
+    );
+    expect(apiiroReportNotes(result.report)).toHaveLength(
+      lastPageHasNext ? 1 : 0,
+    );
+  }
+});
+
+test("Apiiro counts OSS risks without a vulnerability and excludes malformed ones", async () => {
+  const result = await read([
+    { ...oss, id: "malware", vulnerabilities: [], malware: [{ name: "x" }] },
+    { ...oss, id: "malware-only", vulnerabilities: null, malware: [{}] },
+    { ...oss, id: "empty", vulnerabilities: [] },
+    { ...oss, id: "absent", vulnerabilities: undefined },
+    { ...oss, id: "malformed", vulnerabilities: "none", malware: [{}] },
+    { ...oss, id: "malformed-entry", vulnerabilities: [1] },
+  ]);
+  expect(result.report).toMatchObject({
+    skipped: { malicious_packages: 2, without_vulnerabilities: 2 },
+  });
+  expect(result.read).toBe(2);
+  expect(result.findings).toEqual([]);
+  expect(result.excluded.map((row) => row.source_finding_id)).toEqual([
+    "malformed",
+    "malformed-entry",
+  ]);
+  for (const { reason } of result.excluded)
+    expect(reason).toMatch(/Apiiro OSS vulnerabilit/u);
+  expect(apiiroReportNotes(result.report)).toEqual([
+    "Left out: 2 malicious packages with no vulnerability, 2 OSS risks with no vulnerability",
+  ]);
+});
+
+test("Apiiro keeps a missing risk link optional and excludes a malformed one", async () => {
+  const result = await read([
+    { ...sast, id: "no-link", apiiroRiskUrl: undefined },
+    { ...sast, id: "empty-link", apiiroRiskUrl: "" },
+    { ...sast, id: "bad-link", apiiroRiskUrl: "not a link" },
+  ]);
+  expect(
+    result.findings.map((row) => [row.source_finding_id, row.evidence.url]),
+  ).toEqual([
+    ["no-link", null],
+    ["empty-link", null],
+  ]);
+  expect(result.excluded).toEqual([
+    {
+      position: 3,
+      source_finding_id: "bad-link",
+      reason: "Invalid Apiiro finding URL.",
+    },
+  ]);
 });
 
 test("Apiiro maps SAST risks and labels third-party scanners", async () => {
@@ -334,6 +420,39 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   const dependencies = cliDependencies({ environment: fixture.environment });
   expect(await cli.runCli(args, dependencies), cli.stderr.text()).toBe(0);
   expect(cli.stderr.text()).toContain("Read: 4  Ready: 4  Excluded: 0");
+  expect(cli.stderr.text()).toContain(
+    "Left out: 1 AI-triaged false positive, 1 OSS license risk\n",
+  );
+  expect(cli.stderr.text()).not.toContain("Warning:");
+
+  // An export of malicious packages alone is not a clean result.
+  const malware = { ...oss, vulnerabilities: [], malware: [{ name: "x" }] };
+  await fixture.writeJson({ items: [malware, malware], next: "token" });
+  for (const dryRun of [true, false]) {
+    const empty = createCliTest(main);
+    expect(
+      await empty.runCli(
+        dryRun ? args : [...args.slice(0, -1), "--yes"],
+        dependencies,
+      ),
+      empty.stderr.text(),
+    ).toBe(0);
+    expect(empty.stderr.text()).toContain("Read: 0  Ready: 0  Excluded: 0");
+    expect(empty.stderr.text()).toContain(
+      "Left out: 2 malicious packages with no vulnerability\n",
+    );
+    expect(empty.stderr.text()).toContain("Warning: the last Apiiro page");
+  }
+  const emptyJson = createCliTest(main);
+  expect(
+    await emptyJson.runCli([...args, "--format=json"], dependencies),
+    emptyJson.stderr.text(),
+  ).toBe(0);
+  expect(JSON.parse(emptyJson.stdout.text())).toMatchObject({
+    read: 0,
+    findings: [],
+    report: { skipped: { malicious_packages: 2 }, lastPageHasNext: true },
+  });
 
   await fixture.writeJson([sast, falsePositive, license]);
   const json = createCliTest(main);
@@ -437,6 +556,21 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
       /identity and repository/u,
     );
   }
+  // The stored verdict follows the retained risk, in both directions.
+  expect(sast["triageResult"]).toBe("TruePositive");
+  const relabeledRisk = structuredClone(preview);
+  (relabeledRisk.findings[0]!.evidence.source_data!["risk"] as Risk)[
+    "triageResult"
+  ] = "FalsePositive";
+  const relabeledEvidence = structuredClone(preview);
+  relabeledEvidence.findings[0]!.evidence.details!.scanner_verdict =
+    "FalsePositive";
+  const withoutVerdict = structuredClone(preview);
+  withoutVerdict.findings[0]!.evidence.details!.scanner_verdict = null;
+  for (const mismatch of [relabeledRisk, relabeledEvidence, withoutVerdict])
+    await expect(fixture.prepareNormalized(mismatch)).rejects.toThrow(
+      /triage result of their retained risk/u,
+    );
   // A source without a monitored repository key is not bound to a branch.
   const keyless = structuredClone(preview);
   keyless.report!["repositoryKey"] = null;
