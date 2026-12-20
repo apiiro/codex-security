@@ -37,8 +37,6 @@ export interface ExternalFindingSelection {
   importId?: string;
   ifCurrent?: boolean;
   findings?: Pick<StoredExternalFinding, "id" | "version">[];
-  /** Report which of these source finding IDs are saved for one source. */
-  saved?: { provider: string; sourceKey: string; sourceFindingIds: string[] };
 }
 
 export interface StoredExternalFinding {
@@ -272,37 +270,6 @@ export function listExternalImports(
      ORDER BY i.created_at DESC, i.rowid DESC`,
       )
       .all(selection.repository),
-  };
-}
-
-/** Report which source finding IDs are saved for one source, without evidence. */
-export function savedExternalFindingIds(
-  database: DatabaseSync,
-  selection: ExternalFindingSelection,
-) {
-  requireRepository(selection?.repository);
-  const { provider, sourceKey, sourceFindingIds } = selection.saved ?? {};
-  requireText(provider, "provider");
-  requireText(sourceKey, "sourceKey");
-  if (!Array.isArray(sourceFindingIds))
-    throw new TypeError("sourceFindingIds must be an array.");
-  for (const sourceFindingId of sourceFindingIds)
-    requireText(sourceFindingId, "sourceFindingId");
-  const rows = database
-    .prepare(
-      `SELECT source_finding_id FROM external_source_reports
-       WHERE repository = ? AND provider = ? AND source_key = ?
-         AND source_finding_id IN (SELECT value FROM json_each(?))
-       ORDER BY source_finding_id`,
-    )
-    .all(
-      selection.repository,
-      provider,
-      sourceKey,
-      JSON.stringify(sourceFindingIds),
-    );
-  return {
-    sourceFindingIds: rows.map((row) => String(row.source_finding_id)),
   };
 }
 

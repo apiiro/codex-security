@@ -414,7 +414,6 @@ export async function readApiiroFindings(
     "local",
   );
   const skipped = {
-    false_positives: 0,
     license_risks: 0,
     malicious_packages: 0,
     without_vulnerabilities: 0,
@@ -453,7 +452,6 @@ export async function readApiiroFindings(
         repositoryUrl,
         repositoryKey,
         skipped,
-        skippedFalsePositiveIds: [],
         lastPageHasNext: hasNext,
       },
     },
@@ -461,7 +459,6 @@ export async function readApiiroFindings(
 }
 
 const skippedLabels = {
-  false_positives: ["AI-triaged false positive", "AI-triaged false positives"],
   license_risks: ["OSS license risk", "OSS license risks"],
   malicious_packages: [
     "malicious package with no vulnerability",
@@ -491,46 +488,6 @@ export function apiiroReportNotes(report: ExternalFindings["report"]) {
         ]
       : []),
   ];
-}
-
-/**
- * AI-triaged false positives stay out of a local import unless the risk is
- * already saved: a saved risk is updated, so it does not keep a stale verdict.
- * The report counts the ones left out and lists their IDs.
- */
-export async function apiiroSavedFalsePositives<T extends ExternalFindings>(
-  input: T,
-  savedIds: (sourceFindingIds: string[]) => Promise<ReadonlySet<string>>,
-): Promise<T> {
-  const falsePositives = input.findings.filter(
-    ({ evidence }) => evidence.details?.scanner_verdict === "FalsePositive",
-  );
-  if (!falsePositives.length) return input;
-  const saved = await savedIds(
-    falsePositives.map((row) => row.source_finding_id),
-  );
-  const hidden = new Set(
-    falsePositives.filter((row) => !saved.has(row.source_finding_id)),
-  );
-  if (!hidden.size) return input;
-  const skipped = asRecord(input.report?.["skipped"]);
-  return {
-    ...input,
-    read: input.read - hidden.size,
-    findings: input.findings.filter((row) => !hidden.has(row)),
-    report: {
-      ...input.report,
-      skipped: {
-        ...skipped,
-        false_positives:
-          Number(skipped?.["false_positives"] ?? 0) + hidden.size,
-      },
-      skippedFalsePositiveIds: [
-        ...strings(input.report?.["skippedFalsePositiveIds"]),
-        ...[...hidden].map((row) => row.source_finding_id),
-      ],
-    },
-  };
 }
 
 /** Keep normalized reimports bound to their native risk and declared repository. */
@@ -593,7 +550,7 @@ export function apiiroSourceRepository(
       throw new CodexSecurityError(
         "Apiiro secrets findings must retain only the fields that the apiiro reader keeps.",
       );
-    // A hidden false positive is chosen by this verdict, so it follows the risk.
+    // The stored verdict is the one Apiiro gave the retained risk.
     if ((evidence.details?.scanner_verdict ?? null) !== sastVerdict(risk))
       throw new CodexSecurityError(
         "Apiiro findings must keep the triage result of their retained risk.",

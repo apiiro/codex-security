@@ -107,24 +107,19 @@ start as `not_assessed`.
 The reader leaves these risks out of the import. They are not counted as `Read`
 or `Excluded` and do not change the exit status. The terminal summary counts
 them by reason on a `Left out:` line, also when no finding remains. The
-`--format json` output counts them under `report.skipped` as `false_positives`, `license_risks`,
-`malicious_packages` and `without_vulnerabilities`, and lists the IDs of the
-skipped false positives under `report.skippedFalsePositiveIds`:
+`--format json` output counts them under `report.skipped` as `license_risks`,
+`malicious_packages` and `without_vulnerabilities`:
 
-- SAST risks that Apiiro AI triage marked `FalsePositive`, unless the risk is
-  already saved under the same source key. Risks marked `TruePositive`,
-  `NeedsManualReview` or `Skipped`, and risks with no triage result, are
-  imported.
 - OSS license risks.
 - OSS risks without a vulnerability, such as malicious-package and
   package-health risks. Malicious-package risks, which carry a malware list, are
   counted as `malicious_packages`.
 
-A risk that was imported earlier and that Apiiro later marks `FalsePositive` is
-updated by the next import, so its stored scanner verdict becomes
-`FalsePositive`. It stays stored and is not counted as skipped. To find saved
-risks, the import and its preview ask the local store which of the false
-positives in the file are already saved under the source key.
+SAST risks that Apiiro AI triage marked `FalsePositive` are imported like the
+other SAST risks, with `FalsePositive` as their scanner verdict under
+`evidence.details.scanner_verdict`. The local findings list has no filter by
+scanner verdict, so these findings appear with the others. A repeat import
+updates the verdict of a saved risk when Apiiro changes it.
 
 The preview lists these risks as `Excluded`, each with its reason. A saved
 import stores the remaining findings and exits with status 1 when the report has
@@ -149,8 +144,8 @@ one file of a split export, can be imported on purpose.
 - Local import only. Cloud publication is not supported.
 - SAST, OSS and secrets risks only. Infrastructure-as-code and other risk
   categories are not imported.
-- AI-triaged false positives that are not saved yet are left out and only
-  counted; there is no option to include them.
+- AI-triaged false positives are imported with their verdict; there is no
+  option to leave them out or to filter the local findings by scanner verdict.
 - OSS and secrets risks have no AI triage result.
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another

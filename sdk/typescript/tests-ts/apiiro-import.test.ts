@@ -1,4 +1,5 @@
 import { expect, mock, test } from "bun:test";
+import { existsSync } from "node:fs";
 import examplePages from "../../../examples/apiiro/findings.json";
 import {
   apiiroReportNotes,
@@ -62,12 +63,10 @@ test("Apiiro reads every page and leaves out license risks", async () => {
     repositoryUrl,
     repositoryKey: "example-project-main",
     skipped: {
-      false_positives: 0,
       license_risks: 1,
       malicious_packages: 0,
       without_vulnerabilities: 0,
     },
-    skippedFalsePositiveIds: [],
     lastPageHasNext: false,
   });
 });
@@ -285,7 +284,6 @@ test("Apiiro splits OSS identifiers and the dependency name and version", async 
   expect(result.read).toBe(4);
   expect(result.excluded).toEqual([]);
   expect(result.report!["skipped"]).toEqual({
-    false_positives: 0,
     license_risks: 1,
     malicious_packages: 1,
     without_vulnerabilities: 1,
@@ -538,10 +536,10 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   ];
   const dependencies = cliDependencies({ environment: fixture.environment });
   expect(await cli.runCli(args, dependencies), cli.stderr.text()).toBe(0);
-  expect(cli.stderr.text()).toContain("Read: 4  Ready: 4  Excluded: 0");
-  expect(cli.stderr.text()).toContain(
-    "Left out: 1 AI-triaged false positive, 1 OSS license risk\n",
-  );
+  expect(cli.stderr.text()).toContain("Read: 5  Ready: 5  Excluded: 0");
+  expect(cli.stderr.text()).toContain("Left out: 1 OSS license risk\n");
+  // A preview, also of a false positive, does not create the local store.
+  expect(existsSync(fixture.stateDirectory)).toBe(false);
   expect(cli.stderr.text()).not.toContain("Warning:");
 
   // An export of malicious packages alone is not a clean result.
@@ -573,7 +571,8 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
     report: { skipped: { malicious_packages: 2 }, lastPageHasNext: true },
   });
 
-  await fixture.writeJson([sast, falsePositive, license]);
+  // A false positive is imported with the verdict Apiiro gave it.
+  await fixture.writeJson([falsePositive, license]);
   const json = createCliTest(main);
   expect(
     await json.runCli([...args, "--format=json"], dependencies),
@@ -581,45 +580,69 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   ).toBe(0);
   const preview = JSON.parse(json.stdout.text());
   expect(preview.report.skipped).toEqual({
-    false_positives: 1,
     license_risks: 1,
     malicious_packages: 0,
     without_vulnerabilities: 0,
   });
-  expect(preview.report.skippedFalsePositiveIds).toEqual([falsePositive["id"]]);
   expect(preview.source).toEqual({
     provider: "apiiro",
     source_key: source.sourceKey,
   });
   const saved = await createAndReplayFinding(fixture, preview);
   expect(saved.provider).toBe("apiiro");
-  await fixture.writeJson([{ ...sast, riskLevel: "Medium" }]);
-  expect((await updateStoredFinding(fixture, saved)).evidence.severity).toBe(
-    "medium",
-  );
+  expect(saved.evidence.details?.scanner_verdict).toBe("FalsePositive");
+  // A repeat import updates the saved risk by ID, with its new verdict.
+  await fixture.writeJson([{ ...falsePositive, triageResult: "TruePositive" }]);
+  expect(
+    (await updateStoredFinding(fixture, saved)).evidence.details
+      ?.scanner_verdict,
+  ).toBe("TruePositive");
+});
 
-  // A saved risk that Apiiro later marks FalsePositive is updated; a false
-  // positive that was never saved stays out.
+test("Apiiro previews and replays a file with a false positive and an exclusion", async () => {
+  await using fixture = await checkout();
   await fixture.writeJson([
-    { ...sast, triageResult: "FalsePositive" },
+    license,
     falsePositive,
+    { ...sast, id: "no-repository", entity: null },
+    sast,
   ]);
-  const prepared = await fixture.prepare();
-  expect(prepared.preview.read).toBe(1);
-  expect(prepared.preview.report).toMatchObject({
-    skipped: { false_positives: 1 },
-    skippedFalsePositiveIds: [falsePositive["id"]],
+  const { preview } = await fixture.prepare();
+  const selection = {
+    read: 3,
+    findings: [falsePositive["id"] as string, sast["id"] as string],
+    excluded: [{ position: 2, source_finding_id: "no-repository" }],
+  };
+  const selected = (input: typeof preview) => ({
+    read: input.read,
+    findings: input.findings.map((row) => row.source_finding_id),
+    excluded: input.excluded.map(({ position, source_finding_id }) => ({
+      position,
+      source_finding_id,
+    })),
   });
-  expect((await prepared.import()).counts).toEqual({
-    created: 0,
-    updated: 1,
+  expect(selected(preview)).toEqual(selection);
+  expect(
+    preview.findings.map((row) => row.evidence.details?.scanner_verdict),
+  ).toEqual(["FalsePositive", "TruePositive"]);
+  const replay = await fixture.prepareNormalized(
+    JSON.parse(JSON.stringify(preview)),
+  );
+  expect(selected(replay.preview)).toEqual(selection);
+  expect((await replay.import()).counts).toEqual({
+    created: 2,
+    updated: 0,
     unchanged: 0,
   });
-  const records = await fixture.read();
-  expect(records.map((row) => row.sourceFindingId)).toEqual([
-    sast["id"] as string,
+  expect(
+    (await fixture.read()).map((row) => [
+      row.sourceFindingId,
+      row.evidence.details?.scanner_verdict,
+    ]),
+  ).toEqual([
+    [falsePositive["id"] as string, "FalsePositive"],
+    [sast["id"] as string, "TruePositive"],
   ]);
-  expect(records[0]!.evidence.details?.scanner_verdict).toBe("FalsePositive");
 });
 
 test("Apiiro verifies the declared checkout for reports and normalized replay", async () => {
