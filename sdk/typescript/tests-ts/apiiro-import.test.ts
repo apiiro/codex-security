@@ -321,6 +321,125 @@ test("Apiiro imports secrets without their previews", async () => {
     expect(stored).not.toContain(preview);
 });
 
+test("Apiiro keeps only listed fields of a secrets risk", async () => {
+  const extended = {
+    ...secret,
+    futureField: "synthetic-unlisted-top",
+    constructor: "synthetic-unlisted-prototype",
+    statusOverride: {
+      status: "Ignored",
+      changedOn: "2026-01-16T00:00:00Z",
+      message: "synthetic-unlisted-message",
+    },
+    appearances: [
+      {
+        ...(secret["appearances"] as Risk[])[0],
+        futureField: { nested: "synthetic-unlisted-nested" },
+      },
+      "synthetic-unlisted-entry",
+    ],
+    entity: {
+      ...(secret["entity"] as Risk),
+      details: {
+        ...(secret["entity"] as { details: Risk }).details,
+        futureField: "synthetic-unlisted-deep",
+      },
+    },
+    // A listed plain field never keeps an object.
+    validity: { futureField: "synthetic-unlisted-object" },
+  };
+  const { findings } = await read([extended]);
+  const stored = JSON.stringify(findings);
+  for (const dropped of [
+    "synthetic-unlisted",
+    "futureField",
+    "previewLines",
+    "censoredLines",
+    "secretDigest",
+    secret["secretDigest"] as string,
+    "****",
+  ])
+    expect(stored).not.toContain(dropped);
+  expect(findings[0]!.evidence.source_data!["risk"]).toEqual({
+    id: secret["id"],
+    apiiroRiskUrl: secret["apiiroRiskUrl"],
+    riskLevel: "Critical",
+    riskStatus: "Open",
+    riskCategory: "Secrets",
+    ruleName: "Secrets in code",
+    findingName: "Generic secret",
+    findingCategory: null,
+    secretType: "GenericSecret",
+    secretTypeDescription: "Generic secret",
+    detectionMethod: "PatternedKey",
+    exposure: "Exposed",
+    fileType: "Configuration",
+    discoveredOn: secret["discoveredOn"],
+    commitSha: secret["commitSha"],
+    appearancesTotal: 1,
+    changeLogTotal: 1,
+    appearances: [
+      {
+        branchName: "main",
+        commitSha: secret["commitSha"],
+        commitTime: "2026-01-14T08:00:00Z",
+        inDefaultBranch: true,
+        inLatestCommit: true,
+      },
+    ],
+    changeLog: [
+      {
+        branchName: "main",
+        commitSha: secret["commitSha"],
+        commitTime: "2026-01-14T08:00:00Z",
+        occurrenceType: "Added",
+      },
+    ],
+    entity: secret["entity"],
+    source: secret["source"],
+    sourceCode: secret["sourceCode"],
+    statusOverride: { status: "Ignored", changedOn: "2026-01-16T00:00:00Z" },
+  });
+  // The JSON preview prints the same retained risk.
+  await using fixture = await checkout();
+  await fixture.writeJson([extended]);
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(
+      [
+        "publish",
+        "findings",
+        fixture.file,
+        "--provider=apiiro",
+        "--to=local",
+        `--repository=${fixture.repository}`,
+        `--source-repository-url=${repositoryUrl}`,
+        `--source-key=${source.sourceKey}`,
+        "--dry-run",
+        "--format=json",
+      ],
+      cliDependencies({ environment: fixture.environment }),
+    ),
+    cli.stderr.text(),
+  ).toBe(0);
+  expect(JSON.parse(cli.stdout.text()).findings).toHaveLength(1);
+  for (const dropped of ["synthetic-unlisted", "futureField", "secretDigest"])
+    expect(cli.stdout.text()).not.toContain(dropped);
+  // SAST and OSS risks keep their other fields.
+  const others = await read([
+    { ...sast, futureField: "synthetic-kept" },
+    { ...oss, futureField: "synthetic-kept" },
+  ]);
+  for (const { evidence } of others.findings)
+    expect(evidence.source_data!["risk"]).toMatchObject({
+      futureField: "synthetic-kept",
+    });
+  expect(others.findings[0]!.evidence.source_data!["risk"]).toEqual({
+    ...sast,
+    futureField: "synthetic-kept",
+  });
+});
+
 test("Apiiro excludes risks without a repository and rejects another repository", async () => {
   const result = await read([
     { ...secret, entity: null },
@@ -598,6 +717,28 @@ test("Apiiro verifies the declared checkout for reports and normalized replay", 
     );
     await expect(fixture.prepareNormalized(withPreviews)).rejects.toThrow(
       /secret previews/u,
+    );
+  }
+  // A replayed secrets finding holds only the fields that the reader keeps.
+  for (const extra of [
+    (risk: Risk) => (risk["futureField"] = "synthetic-unlisted"),
+    (risk: Risk) => (risk["constructor"] = "synthetic-unlisted"),
+    (risk: Risk) =>
+      ((risk["appearances"] as Risk[])[0]!["futureField"] = "synthetic"),
+    (risk: Risk) =>
+      ((risk["entity"] as { details: Risk }).details["futureField"] = null),
+    (risk: Risk) => (risk["validity"] = { nested: "synthetic-unlisted" }),
+    (risk: Risk) => (risk["source"] = ["synthetic-unlisted"]),
+    // A secrets finding stays one without its secret type.
+    (risk: Risk) => {
+      delete risk["secretType"];
+      risk["futureField"] = "synthetic-unlisted";
+    },
+  ]) {
+    const withExtra = structuredClone(secrets);
+    extra(withExtra.findings[0]!.evidence.source_data!["risk"] as Risk);
+    await expect(fixture.prepareNormalized(withExtra)).rejects.toThrow(
+      /only the fields that the apiiro reader keeps/u,
     );
   }
   await fixture.writeJson([sast]);

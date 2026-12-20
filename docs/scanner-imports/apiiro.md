@@ -66,11 +66,11 @@ source. Reuse the same source key for later exports of that repository, and for
 its SAST, OSS and secrets files. A repeat import updates matching evidence; omitted risks remain
 stored. Duplicate risk IDs are excluded rather than choosing one row.
 
-| Apiiro risk | Finding kind | Mapped fields                                                                                                                                                                             |
-| ----------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SAST        | `sast`       | `issueTitle` as the title, description, remediation, bare `CWE-n` weakness IDs and the AI triage result as the scanner verdict                                                            |
-| OSS         | `advisory`   | Package name and version split from `dependencyName`, CVE and GHSA advisory IDs, CWE weakness IDs, nearest fixed versions and the manifest path                                           |
-| Secrets     | `secret`     | Secret type, validity and the commit as the code revision. Secret previews, censored lines and the secret digest are removed from the stored evidence, including the retained risk record |
+| Apiiro risk | Finding kind | Mapped fields                                                                                                                                   |
+| ----------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| SAST        | `sast`       | `issueTitle` as the title, description, remediation, bare `CWE-n` weakness IDs and the AI triage result as the scanner verdict                  |
+| OSS         | `advisory`   | Package name and version split from `dependencyName`, CVE and GHSA advisory IDs, CWE weakness IDs, nearest fixed versions and the manifest path |
+| Secrets     | `secret`     | Secret type, validity and the commit as the code revision. The retained risk record keeps only a fixed list of fields, described below          |
 
 Every finding also keeps the risk level, repository URL and branch, file path
 and line, Apiiro risk link, risk status and policy name. The scanners that
@@ -78,6 +78,15 @@ reported the risk are stored as the scanner origin, so findings that Apiiro
 ingested from another scanner stay labelled with that scanner. The Apiiro risk
 is retained under `evidence.source_data.risk`. A SAST risk without an issue
 title uses its finding name, then its policy name.
+
+For a secrets risk, the retained record keeps only a fixed list of fields, at
+every depth: identifiers, links, names, statuses, levels, dates, the secret
+type and validity, the branch, commit, file path and line, and the repository,
+application and team it belongs to. Every other field is dropped, including
+fields that Apiiro adds later. So the secret previews, the censored lines and
+the secret digest are never stored or printed, and neither are comments,
+override messages, tags or contributors. SAST and OSS risks are retained whole,
+without those preview and digest fields.
 
 Apiiro status and triage do not set a Codex verdict: new local assessments
 start as `not_assessed`.

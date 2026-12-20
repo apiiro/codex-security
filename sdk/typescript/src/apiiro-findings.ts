@@ -58,6 +58,8 @@ const censoredFields = ["appearances", "changeLog"];
  * and without the digest of the secret value.
  */
 function retainedRisk(risk: Risk): Risk {
+  if (risk["secretType"] !== undefined)
+    return keptFields(risk, secretFields) as Risk;
   // Copy only the objects that lose a field; the rest of the risk is shared.
   const copy = { ...risk };
   delete copy["previewLines"];
@@ -71,6 +73,115 @@ function retainedRisk(risk: Risk): Risk {
         return rest;
       });
   return copy;
+}
+
+type Fields = { [name: string]: true | Fields };
+
+const entityFields: Fields = {
+  id: true,
+  name: true,
+  apiiroUrl: true,
+  businessImpact: true,
+};
+const occurrenceFields: Fields = {
+  branchName: true,
+  commitSha: true,
+  commitTime: true,
+};
+
+/**
+ * The only fields retained from a secrets risk: identifiers, links, names,
+ * statuses, levels, dates and code positions. Free text, tags, people and any
+ * field that Apiiro adds later are dropped, at every depth, so a field that
+ * can hold a secret value, a preview or a digest is never stored.
+ */
+const secretFields: Fields = {
+  id: true,
+  apiiroRiskUrl: true,
+  riskLevel: true,
+  riskStatus: true,
+  riskCategory: true,
+  riskScore: true,
+  ruleName: true,
+  findingName: true,
+  findingCategory: true,
+  secretType: true,
+  secretTypeDescription: true,
+  validity: true,
+  detectionMethod: true,
+  exposure: true,
+  fileType: true,
+  discoveredOn: true,
+  dueDate: true,
+  firstValidatedOn: true,
+  lastValidatedOn: true,
+  commitSha: true,
+  appearancesTotal: true,
+  changeLogTotal: true,
+  appearances: {
+    ...occurrenceFields,
+    inDefaultBranch: true,
+    inLatestCommit: true,
+    inMonitoredBranch: true,
+  },
+  changeLog: { ...occurrenceFields, occurrenceType: true },
+  entity: {
+    type: true,
+    details: {
+      key: true,
+      name: true,
+      branchName: true,
+      url: true,
+      serverUrl: true,
+      profileUrl: true,
+      isArchived: true,
+      riskLevel: true,
+      businessImpact: true,
+    },
+  },
+  source: { name: true, url: true },
+  sourceCode: { filePath: true, lineNumber: true, url: true },
+  riskLevelOverride: { riskLevel: true, changedOn: true },
+  statusOverride: { status: true, changedOn: true, expirationDate: true },
+  actionsTaken: {
+    actionType: true,
+    dateTaken: true,
+    ticketStatus: true,
+    url: true,
+  },
+  applications: entityFields,
+  applicationGroups: entityFields,
+  orgTeams: entityFields,
+  insights: { name: true, sentiment: true },
+};
+
+/** A listed field holds a plain value, an object or a list of objects. */
+function keptFields(value: unknown, fields: Fields): unknown {
+  if (Array.isArray(value))
+    return value.filter(isRecord).map((entry) => keptFields(entry, fields));
+  if (!isRecord(value)) return null;
+  const kept: Risk = {};
+  for (const [name, field] of Object.entries(fields)) {
+    if (!(name in value)) continue;
+    const entry = value[name];
+    if (field !== true) kept[name] = keptFields(entry, field);
+    else if (entry === null || typeof entry !== "object") kept[name] = entry;
+  }
+  return kept;
+}
+
+/** Whether a retained secrets risk holds anything that `keptFields` drops. */
+function hasOtherFields(value: unknown, fields: Fields | true): boolean {
+  if (fields === true) return value !== null && typeof value === "object";
+  if (Array.isArray(value))
+    return value.some(
+      (entry) => !isRecord(entry) || hasOtherFields(entry, fields),
+    );
+  if (!isRecord(value)) return value !== null;
+  return Object.entries(value).some(
+    ([name, entry]) =>
+      !Object.hasOwn(fields, name) || hasOtherFields(entry, fields[name]!),
+  );
 }
 
 function hasSecretPreview(risk: Risk) {
@@ -474,6 +585,13 @@ export function apiiroSourceRepository(
     if (hasSecretPreview(risk))
       throw new CodexSecurityError(
         "Apiiro findings must not retain secret previews, censored lines or digests.",
+      );
+    if (
+      (evidence.details?.kind === "secret" || "secretType" in risk) &&
+      hasOtherFields(risk, secretFields)
+    )
+      throw new CodexSecurityError(
+        "Apiiro secrets findings must retain only the fields that the apiiro reader keeps.",
       );
     // A hidden false positive is chosen by this verdict, so it follows the risk.
     if ((evidence.details?.scanner_verdict ?? null) !== sastVerdict(risk))
