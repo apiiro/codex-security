@@ -131,11 +131,15 @@ exclusions:
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another
   repository key is rejected.
-- A file is read into memory as a whole. In a test with synthetic SAST risks, a
-  250 MB file of 32,000 risks was saved in 24 seconds with a peak of 5 GB of
-  memory, and a 380 MB file of 48,000 risks failed with `Invalid string length`.
-  `--format json` prints every finding, so it fails earlier than the default
-  output. For a larger export, split the array of pages into several files and
+- A file is read into memory as a whole, so keep one file under about 200 MB.
+  In a test with synthetic SAST risks of about 8 KB each, a 200 MB file of
+  25,000 risks was saved in 15 seconds with a peak of 4 GB of memory, also with
+  `--format json`. A 260 MB file of 33,000 risks was still saved, in 21 seconds
+  with a peak of 5 GB, and a 270 MB file of 34,000 risks failed with
+  `Invalid string length`. A save with `--format json` prints every finding, so
+  it fails earlier: it failed at 250 MB and 32,000 risks. The limit is the
+  largest string that Node.js can hold, so larger risks reach it with fewer
+  rows. For a larger export, split the array of pages into several files and
   import each one with the same source key: a repeat import adds and updates
   findings and removes none.
 - Locations have a file path and a start line only: no end line or columns.
