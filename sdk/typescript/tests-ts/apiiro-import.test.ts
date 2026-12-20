@@ -635,13 +635,15 @@ test("Apiiro previews and replays a file with a false positive and an exclusion"
     unchanged: 0,
   });
   expect(
-    (await fixture.read()).map((row) => [
-      row.sourceFindingId,
-      row.evidence.details?.scanner_verdict,
-    ]),
+    (await fixture.read())
+      .map((row) => [
+        row.sourceFindingId,
+        row.evidence.details?.scanner_verdict,
+      ])
+      .sort(),
   ).toEqual([
-    [falsePositive["id"] as string, "FalsePositive"],
     [sast["id"] as string, "TruePositive"],
+    [falsePositive["id"] as string, "FalsePositive"],
   ]);
 });
 
