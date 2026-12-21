@@ -542,7 +542,8 @@ test("the CLI imports Apiiro pages without exclusions and updates on replay", as
   expect(existsSync(fixture.stateDirectory)).toBe(false);
   expect(cli.stderr.text()).not.toContain("Warning:");
 
-  // An export of malicious packages alone is not a clean result.
+  // An export of malicious packages alone is not an error: it exits 0 and the
+  // summary says what was left out.
   const malware = { ...oss, vulnerabilities: [], malware: [{ name: "x" }] };
   await fixture.writeJson({ items: [malware, malware], next: "token" });
   for (const dryRun of [true, false]) {

@@ -115,6 +115,10 @@ them by reason on a `Left out:` line, also when no finding remains. The
   package-health risks. Malicious-package risks, which carry a malware list, are
   counted as `malicious_packages`.
 
+An export that holds only such risks, for example only malicious packages, is
+not an error: the import reads 0 findings, prints the `Left out:` line, stores
+nothing and exits with status 0.
+
 SAST risks that Apiiro AI triage marked `FalsePositive` are imported like the
 other SAST risks, with `FalsePositive` as their scanner verdict under
 `evidence.details.scanner_verdict`. The local findings list has no filter by
@@ -137,7 +141,8 @@ A page names the page that follows it in `next`. When the last page in the file
 names a next page, the file is not the whole export: the terminal summary
 prints a warning and the `--format json` output sets `report.lastPageHasNext`
 to `true`. The risks in the file are still imported, so a part of an export, or
-one file of a split export, can be imported on purpose.
+one file of a split export, can be imported on purpose. The warning does not
+change the exit status, so check for it when the file should be a whole export.
 
 ## Known limitations
 
