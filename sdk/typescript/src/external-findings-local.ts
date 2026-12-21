@@ -992,6 +992,7 @@ export async function prepareLocalImport(
       references,
       context.repository,
       dependencies.signal,
+      options.sourceKey,
     );
     let bound = false;
     if (source) {

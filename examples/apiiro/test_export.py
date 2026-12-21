@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,6 +61,44 @@ class ExportTests(unittest.TestCase):
                 export("sast", REPOSITORY, self.output, self.request)
             self.assertFalse(self.output.exists())
 
+    def test_a_failed_page_removes_the_partial_export(self):
+        self.request.side_effect = [page("a", next_token="t"), TimeoutError("timed out")]
+        with self.assertRaises(TimeoutError):
+            export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_a_repeated_cursor_stops_the_export_and_removes_the_partial_file(self):
+        for tokens in (["t", "t"], ["a", "b", "a"]):
+            with self.subTest(tokens=tokens):
+                self.request.reset_mock()
+                self.request.side_effect = [page("x", next_token=token) for token in tokens]
+                with self.assertRaisesRegex(ValueError, "repeated a cursor"):
+                    export("sast", REPOSITORY, self.output, self.request)
+                self.assertEqual(self.request.call_count, len(tokens))
+                self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_the_final_path_appears_only_when_the_export_is_complete(self):
+        def respond(_path):
+            self.assertFalse(self.output.exists())
+            return page("a")
+
+        self.request.side_effect = respond
+        export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        if os.name == "posix":
+            self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+
+    def test_an_export_created_during_the_run_is_not_overwritten(self):
+        def respond(_path):
+            self.output.write_bytes(b"previous")
+            return page("a")
+
+        self.request.side_effect = respond
+        with self.assertRaises(FileExistsError):
+            export("sast", REPOSITORY, self.output, self.request)
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+
     def test_existing_output_is_kept_and_nothing_is_requested(self):
         self.output.write_bytes(b"previous")
         with self.assertRaises(FileExistsError):
@@ -68,8 +107,36 @@ class ExportTests(unittest.TestCase):
         self.request.assert_not_called()
 
     def test_invalid_origin_or_token_is_rejected_without_echoing_the_token(self):
-        for url in ("http://apiiro.example.org", "https://apiiro.example.org/path", "apiiro"):
-            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "HTTPS origin"):
+        for url in (
+            "http://apiiro.example.org",
+            "https://apiiro.example.org/path",
+            "apiiro",
+            "https://apiiro.example.org@other.example.org",
+            "https://user:password@apiiro.example.org",
+            "https://apiiro.example.org\uff20other.example.org",
+            "https://apiiro.example.org?query=1",
+            "https://apiiro.example.org?",
+            "https://apiiro.example.org#fragment",
+            "https://apiiro.example.org:port",
+            "https://apiiro.example.org:65536",
+            "https://apiiro.example.org:0",
+            "https://",
+        ):
+            with (
+                self.subTest(url=url),
+                patch("export.http.client.HTTPSConnection") as connect,
+                self.assertRaisesRegex(ValueError, "HTTPS origin"),
+            ):
+                try:
+                    apiiro_request(url, "example-token")
+                finally:
+                    connect.assert_not_called()
+        for url in (
+            "https://apiiro.example.org/",
+            "https://apiiro.example.org:8443",
+            "https://[::1]",
+        ):
+            with self.subTest(url=url):
                 apiiro_request(url, "example-token")
         with self.assertRaises(ValueError) as error:
             apiiro_request("https://apiiro.example.org", "synthetic-private\r\nnext-header")
@@ -98,6 +165,33 @@ class ExportTests(unittest.TestCase):
                     headers={"Authorization": "Bearer example-token"},
                 )
                 connection.close.assert_called_once()
+
+    def test_throttled_failed_and_timed_out_requests_are_retried_with_backoff(self):
+        ready = Mock(status=200)
+        ready.read.return_value = b"ready"
+        sleep = Mock()
+        with patch("export.http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.side_effect = [
+                Mock(status=429),
+                TimeoutError("timed out"),
+                Mock(status=503),
+                ready,
+            ]
+            request = apiiro_request("https://apiiro.example.org", "example-token", sleep)
+            self.assertEqual(request("/rest-api/v2/risks/sast"), b"ready")
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 8])
+            self.assertEqual(connect.return_value.close.call_count, 4)
+
+    def test_retries_stop_after_the_last_backoff_without_echoing_the_token(self):
+        sleep = Mock()
+        with patch("export.http.client.HTTPSConnection") as connect:
+            connect.return_value.getresponse.return_value = Mock(status=503)
+            request = apiiro_request("https://apiiro.example.org", "example-token", sleep)
+            with self.assertRaisesRegex(ValueError, "503") as error:
+                request("/rest-api/v2/risks/sast")
+            self.assertNotIn("example-token", str(error.exception))
+            self.assertEqual(connect.return_value.request.call_count, 4)
+            self.assertEqual(sleep.call_count, 3)
 
 
 if __name__ == "__main__":
