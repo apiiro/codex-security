@@ -14,16 +14,8 @@ import {
   modelscanReportFormat,
   readModelScanFindings,
 } from "./modelscan-findings.js";
-import {
-  readTenableFindings,
-  tenableReportFormat,
-  tenableSourceRepository,
-} from "./tenable-findings.js";
-import {
-  readCrowdStrikeFindings,
-  crowdstrikeReportFormat,
-  crowdstrikeCheckout,
-} from "./crowdstrike-findings.js";
+import { readTenableFindings } from "./tenable-findings.js";
+import { readCrowdStrikeFindings } from "./crowdstrike-findings.js";
 import {
   readTenzaiFindings,
   tenzaiReportFormat,
@@ -46,7 +38,7 @@ import {
   normalizeSemgrepFindings,
   readSemgrepReport,
 } from "./semgrep-findings.js";
-import { semgrepPlatformReportRepository } from "./semgrep-platform-findings.js";
+import { semgrepPlatformReportScope } from "./semgrep-platform-findings.js";
 import { normalizeTrivyFindings } from "./trivy-findings.js";
 import { readOpenGrepFindings } from "./opengrep-findings.js";
 import {
@@ -81,19 +73,6 @@ export const LOCAL_ONLY_PROVIDERS = {
       references: readonly ExternalSourceRepository[],
     ) => localScannerRepository(url, references, "ModelScan").source,
   },
-  tenable: {
-    name: "Tenable",
-    format: tenableReportFormat,
-    read: (path: string, url = "", local?: LocalReaderContext) =>
-      readTenableFindings(path, url, local?.references),
-    checkout: tenableSourceRepository,
-  },
-  crowdstrike: {
-    name: "CrowdStrike",
-    format: crowdstrikeReportFormat,
-    read: readCrowdStrikeFindings,
-    checkout: crowdstrikeCheckout,
-  },
   tenzai: {
     name: "Tenzai",
     format: tenzaiReportFormat,
@@ -115,10 +94,6 @@ export const LOCAL_ONLY_PROVIDERS = {
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
-
-export const localOnlyReaders = Object.keys(LOCAL_ONLY_PROVIDERS)
-  .filter(isLocalOnly)
-  .map((provider) => ({ provider, ...LOCAL_ONLY_PROVIDERS[provider] }));
 
 export function isLocalOnly(provider: string): provider is LocalOnlyProvider {
   return Object.hasOwn(LOCAL_ONLY_PROVIDERS, provider);
@@ -281,8 +256,20 @@ export async function readExternalFindings(
     const { read } = LOCAL_ONLY_PROVIDERS[provider];
     return { findings: await read(path, sourceRepositoryUrl, local) };
   }
+  if (provider === "crowdstrike")
+    return {
+      findings: await readCrowdStrikeFindings(
+        path,
+        sourceRepositoryUrl,
+        target,
+      ),
+    };
   const references = local?.references ?? [];
   const url = sourceRepositoryUrl ?? "";
+  if (provider === "tenable")
+    return {
+      findings: await readTenableFindings(path, url, references, target),
+    };
   if (provider === "sonar") {
     const findings = await readSonarFindings(path, url, target);
     const binding = findings.report?.["repositoryUrl"];
@@ -308,7 +295,7 @@ export async function readExternalFindings(
       },
       target,
     );
-    if (semgrepPlatformReportRepository(findings)) return { findings };
+    if (semgrepPlatformReportScope(findings)?.url) return { findings };
     const sourceRepositories = sarifFileRepositories(input, "Semgrep") ?? [];
     if (!sourceRepositories.length && sourceRepositoryUrl)
       sourceRepositories.push({ url: sourceRepositoryUrl });

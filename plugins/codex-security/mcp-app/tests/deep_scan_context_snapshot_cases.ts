@@ -3,10 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import {
-  createWorkbenchRunner,
-  pluginRoot,
-} from "./workbench-command-fixture.ts";
+import { viaCli } from "./support/commands.ts";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import {
   assertWorkerPermissionProfile,
   fakeCodexFixture,
@@ -30,7 +28,7 @@ if (args.includes('app-server')) {
   const resume = args.indexOf('resume');
   const turn = resume === -1 ? "fresh" : "resumed";
   const settings = readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8');
-  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args[resume + 1];
+  const scanId = resume < 0 ? JSON.parse(stdin.match(/\x60\x60\x60json\\n([\\s\\S]*?)\\n\x60\x60\x60/)[1]).scanId : args.at(-1);
   writeFileSync(path.join(root, "..", turn + '.json'), JSON.stringify({stdin, args, settings, scanId}));
   console.log(JSON.stringify({type: 'thread.started', thread_id: scanId}));
   if (resume !== -1) writeFileSync(path.join(root, 'result.json'), JSON.stringify({
@@ -121,7 +119,7 @@ export async function testDeepScanContextSnapshots() {
       owner,
     ]);
     await update(scanId, original);
-    const init = new WorkbenchDeepScanStore(runWorkbench);
+    const init = new WorkbenchDeepScanStore(viaCli(runWorkbench));
     const scans = [
       await init.begin({ scanId, threadId: owner, scanRoot }),
       await init.begin({
@@ -145,7 +143,7 @@ export async function testDeepScanContextSnapshots() {
           index === 0 ? "../../../../sdk/typescript/_bundled_plugin" : "../..",
         );
         await update(scanId, later);
-        const store = new WorkbenchDeepScanStore(runWorkbench);
+        const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
         const run = await store.begin({ scanId, threadId: owner, scanRoot });
         assert.ok(createdAt);
         assert.equal(run.createdAt, createdAt);
