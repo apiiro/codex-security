@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { historicalTime } from "../src/workbench/completion-time.ts";
 import { scanStartKey } from "../src/workbench/scan-summary.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
@@ -239,6 +240,53 @@ test("scan history exposes recipe availability without private context or full f
         assert.ok(!(key in row));
     }
   }
+});
+
+test("repository summaries preserve scan text and validate hidden scans", async (t) => {
+  const { db, scans, repositories } = await history(t, true);
+  db.prepare("UPDATE scans SET name=?, target_summary=? WHERE id=?").run(
+    "\ufeffRésumé\0続き",
+    "first\nsecond",
+    ids[1],
+  );
+  db.prepare(
+    "INSERT INTO standard_reviewed_files(scan_id, relative_path, content_sha256, closed_at) VALUES(?,?,?,?)",
+  ).run(ids[1], "src/handler.ts", "a".repeat(64), now);
+  const phase = { phase: "validation", observedAt: now };
+  db.prepare(
+    "UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?",
+  ).run(JSON.stringify(phase), ids[1]);
+  const { latestScan } = (await repositories({ targetId: "target0" }))
+    .repositories[0];
+  assert.equal(latestScan.name, "\ufeffRésumé\0続き");
+  assert.equal(latestScan.progress.coverage.filesReviewed, 1n);
+  assert.deepEqual(latestScan.progress.lastObservedPhase, phase);
+  assert.deepEqual(latestScan, (await scans({ scanId: ids[1] })).scans[0]);
+
+  db.prepare("UPDATE scans SET name=CAST(x'ff' AS TEXT) WHERE id=?").run(
+    ids[0],
+  );
+  await assert.rejects(repositories({ targetId: "target2" }), /encoded data/);
+});
+
+test("repository counts resolve unbound scans only with a unique generation", async (t) => {
+  const { db, targets, repositories } = await history(t, "all");
+  await rm(targets[0], { recursive: true });
+  db.exec("UPDATE finding_occurrences SET finding_id='finding-0'");
+  const bind = db.prepare(
+    "UPDATE scans SET repository_generation=? WHERE id=?",
+  );
+  bind.run("first", ids[0]);
+  const count = async () =>
+    (await repositories({ targetId: "target0" })).repositories[0]
+      .openFindingsCount;
+  assert.equal(await count(), 1);
+  bind.run("second", ids[1]);
+  assert.equal(await count(), 3);
+  db.exec(
+    "UPDATE finding_occurrences SET created_at='invalid' WHERE id='occurrence-2'",
+  );
+  await assert.rejects(count(), /Could not order saved finding decisions/);
 });
 
 test("only scans with progress count, with duplicate names detected even on an unscanned page", async (t) => {
@@ -541,12 +589,7 @@ test("only explained prior false positives become feedback, with later decisions
 
 test("absolute home-relative repository paths resolve through missing components, while relative paths stay unavailable", async (t) => {
   const { root, db, repositories } = await history(t);
-  const home = process.env.HOME;
-  process.env.HOME = root;
-  t.after(() => {
-    if (home === undefined) delete process.env.HOME;
-    else process.env.HOME = home;
-  });
+  t.after(replaceEnvironment({ HOME: root }));
   for (const [id, path, available] of [
     ["home", "~/missing/../needle-first", true],
     ["relative", ".", false],
@@ -575,6 +618,18 @@ test("history orders UTC, compact offsets and fractional seconds without floatin
   assert.equal(
     scanStartKey("20260101T010000+010000.5"),
     scanStartKey("2025-12-31T23:59:59.500Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T010000.123456700+0100"),
+    scanStartKey("2026-07-01T00:00:00.1234567Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T010000.1234567+010000.1234568"),
+    scanStartKey("2026-06-30T23:59:59.9999999Z"),
+  );
+  assert.equal(
+    scanStartKey("20260701T000000.9999999-000000.0000002"),
+    scanStartKey("2026-07-01T00:00:01.0000001Z"),
   );
   for (const digits of ["", "123456", "000000000", "0".repeat(4999)]) {
     const earlier = "1970-01-01T00:00:00." + digits + "1z";
@@ -855,11 +910,18 @@ test("comparison groups retain uncertainty, coverage, and triage as confirmed li
 
 test("matching plans retain unavailable links without loading future or cached evidence", async (t) => {
   const { db, targets } = await history(t, "all");
-  const { matchingPlan } = await importSource(
+  const { matchingInputs, matchingPlan } = await importSource(
     "src/workbench/comparison-plan.ts",
   );
   const target = targets[0];
-  const selected = comparison.scans(db, "1 ORDER BY id", []);
+  const setStart = db.prepare("UPDATE scans SET started_at=? WHERE id=?");
+  setStart.run("2026-01-01T00:00:00.000000001Z", ids[0]);
+  setStart.run("2026-01-01T00:00:00.000000002Z", ids[1]);
+  // Truncating this legacy start to microseconds would load its links first.
+  setStart.run("20260101T010000.000000003+0100", ids[2]);
+  const selected = comparison
+    .scans(db, "1 ORDER BY id", [])
+    .sort(comparison.scanOrder);
   const plan = (available: string[], afterScanId?: string, force = false) =>
     matchingPlan(
       db,
@@ -874,6 +936,16 @@ test("matching plans retain unavailable links without loading future or cached e
       WHERE id='occurrence-1'`);
   match(db, 0, 2);
   match(db, 1, 2);
+  assert.equal(
+    matchingInputs(
+      db,
+      comparison.selectedScan(db, ids[0]),
+      comparison.selectedScan(db, ids[1]),
+      [],
+      [],
+    ).knownFindingGroups,
+    undefined,
+  );
   const all = plan(ids);
   assert.equal(all.skippedPairs, 2);
   assert.equal(all.batches.length, 1);
