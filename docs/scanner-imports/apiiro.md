@@ -155,11 +155,12 @@ change the exit status, so check for it when the file should be a whole export.
 - One monitored repository per file. Apiiro keeps one repository key per
   monitored branch, so a file with risks from another repository or another
   repository key is rejected.
-- The export helper selects risks by category and repository only. To export
-  a subset, for example by risk level, request the same endpoint with more
-  `filters[...]` parameters, such as `filters[RiskLevel]`, and save the pages
-  as a JSON array, as the helper does. The Apiiro API reference lists the
-  filters of each endpoint.
+- The export helper selects risks by category and repository only and has no
+  other filters. To export a subset, for example by risk level, do not use the
+  helper: call the Apiiro REST API yourself. Request the risks endpoint of the
+  category with `filters[RepositoryID]` and more `filters[...]` parameters,
+  such as `filters[RiskLevel]`, follow each `next` token and save the pages as
+  a JSON array. The Apiiro API reference lists the filters of each endpoint.
 - A file is read into memory as a whole, so keep one file under about 200 MB.
   In a test with synthetic SAST risks of about 8 KB each, a 200 MB file of
   25,000 risks was saved in 15 seconds with a peak of 4 GB of memory, also with
