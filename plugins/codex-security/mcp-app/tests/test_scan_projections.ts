@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { importPluginSource, importSource } from "./import-module.ts";
 import { finding, scanId } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { scanReport } = await importSource("src/scan-report.ts");
 const { renderFindingsHtml } = await importSource("src/findings-html.ts");
@@ -59,6 +59,43 @@ function report(
     { ...coverage, ...review },
   ).toString("utf8");
 }
+
+test("scoped Deep reports group worker instances without child extensions", () => {
+  const findings = [0, 1].map((index) => ({
+    ...issue,
+    occurrenceId: `occ_${index}`,
+    identity: { ...issue.identity, instance: String(index) },
+    provenance: {
+      ...issue.provenance,
+      candidateId: "shared",
+      sourceFindingIds: [`worker:${index}`],
+    },
+  }));
+  const text = scanReport(
+    { scan },
+    { findings },
+    { ...coverage, mode: "scoped_path" },
+  ).toString();
+  assert.ok(text.includes("| Reportable DSS findings | 1 |"));
+  assert.ok(text.includes("| Report instances | 2 |"));
+});
+
+test("retained worker findings without candidate IDs stay distinct", () => {
+  const findings = ["first", "second"].map((anchor) => ({
+    ...issue,
+    occurrenceId: `occ_${anchor}`,
+    findingId: `csf_${anchor}`,
+    identity: { anchor, instance: "primary" },
+    provenance: { ...issue.provenance, workerId: "worker" },
+  }));
+  const text = scanReport(
+    { scan: { ...scan, status: "interrupted" } },
+    { findings },
+    { ...coverage, mode: "scoped_path" },
+  ).toString();
+  assert.ok(text.includes("| Reportable DSS findings | 2 |"));
+  assert.ok(text.includes("| Report instances | 2 |"));
+});
 
 test("reports keep structured content inside its section and preserve authored Markdown", () => {
   const text = report({
@@ -264,21 +301,66 @@ test("an interrupted HTML report preserves deferred IDs and deduplicates general
 });
 
 async function run(
-  fields: Fields = {},
+  fields: Fields | Fields[] = {},
   context: Fields = {},
   mode = "repository",
   deferredReasons: string[] = [],
 ) {
+  const rows = Array.isArray(fields) ? fields : [fields];
   const output = await findingsSarif({
     contract: {
       manifest: { scan: { ...scan, ...context } },
-      findings: { findings: [{ ...issue, ...fields }] },
+      findings: { findings: rows.map((row) => ({ ...issue, ...row })) },
       mode,
     },
     coverage: { deferred: deferredReasons.map((reason) => ({ reason })) },
   });
   return JSON.parse(output).runs[0];
 }
+
+test("SARIF omits the generated CSV rule from source metadata", async () => {
+  const csv = await run({
+    ruleId: "import.csv",
+    provenance: { source: "csv_import" },
+    extensions: { import: { sourceRuleId: "import.csv" } },
+  });
+  assert.equal(csv.results[0].properties.sourceRuleId, undefined);
+});
+
+test("SARIF keeps each source rule with its occurrence when JSON imports share a stored rule", async () => {
+  const sourceRules: Record<string, string> = {
+    occ_1: "vendor/path",
+    occ_2: "vendor/query",
+    occ_3: "vendor/path",
+    occ_4: "vendor/redirect",
+  };
+  const rows = Object.keys(sourceRules).map((occurrenceId) => ({
+    occurrenceId,
+    findingId: `finding_${occurrenceId}`,
+    fingerprints: { primary: `fingerprint_${occurrenceId}` },
+    ruleId: "import.json",
+    provenance: { source: "json_import" },
+  }));
+  for (const input of [rows.slice(0, 1), rows, rows.toReversed()]) {
+    const control = await run(rows.slice(0, input.length));
+    const output = await run(
+      input.map((row) => ({
+        ...row,
+        extensions: { import: { sourceRuleId: sourceRules[row.occurrenceId] } },
+      })),
+    );
+    assert.equal(output.tool.driver.rules[0].id, "import.json");
+    assert.equal(output.results.length, input.length);
+    for (const { properties } of output.results) {
+      assert.equal(
+        properties.sourceRuleId,
+        sourceRules[properties.occurrenceId],
+      );
+      delete properties.sourceRuleId;
+    }
+    assert.deepEqual(output, control);
+  }
+});
 
 test("SARIF normalizes CWE tags without coercing digits or changing the recorded spelling", async () => {
   const digits = "9".repeat(5000);
@@ -359,8 +441,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
   const { loadSealedContract } = await importPluginSource(
     "src/sealed-contract.ts",
   );
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("sealed-legacy-");
   const fixture = join(import.meta.dirname, "../../examples/completed-scan");
   const manifest = await readJson(fixture, "scan-manifest.json");
@@ -416,8 +497,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
 });
 
 test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directories and links", async (t) => {
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const root = await temporary.create("sarif-source-");
   const source = join(root, "src");
   await mkdir(source);

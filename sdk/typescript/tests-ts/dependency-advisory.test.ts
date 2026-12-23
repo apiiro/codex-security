@@ -36,12 +36,11 @@ const record = {
       ranges: [
         {
           type: "SEMVER",
-          events: [
-            { introduced: "0" },
-            { fixed: "1.2.0" },
-            { introduced: "2.0.0" },
-            { last_affected: "2.0.1" },
-          ],
+          events: [{ introduced: "0" }, { fixed: "1.2.0" }],
+        },
+        {
+          type: "SEMVER",
+          events: [{ introduced: "2.0.0" }, { last_affected: "2.0.1" }],
         },
       ],
     },
@@ -111,6 +110,10 @@ test("CVE aliases freeze the original advisory text and disjoint version events"
 
 test("blocked OSV falls back to published GitHub records for this CVE and keeps their ranges", async () => {
   const ghsa = "GHSA-aaaa-bbbb-cccc";
+  const pip = (name: string, range: string) => ({
+    package: { ecosystem: "pip", name },
+    vulnerable_version_range: range,
+  });
   const github = {
     ghsa_id: ghsa,
     cve_id: cve,
@@ -124,19 +127,13 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
     withdrawn_at: null,
     vulnerabilities: [
       {
-        package: { ecosystem: "pip", name: "Sample_Codec" },
-        vulnerable_version_range: "= 1.2.0",
+        ...pip("Sample_Codec", "= 1.2.0"),
         first_patched_version: "1.3.0",
         vulnerable_functions: [],
       },
-      {
-        package: { ecosystem: "pip", name: "build" },
-        vulnerable_version_range: ">= 1.0, = 1.2.0+cpu",
-      },
-      {
-        package: { ecosystem: "pip", name: "other" },
-        vulnerable_version_range: "before the patch",
-      },
+      pip("build", ">= 1.0, = 1.2.0+cpu"),
+      pip("other", "before the patch"),
+      pip("app", "< 4.1.3.post1"),
     ],
   };
   const { advisories } = await lookupDependencyAdvisory(
@@ -180,6 +177,8 @@ test("blocked OSV falls back to published GitHub records for this CVE and keeps 
   expect(check("1.2.1")).toMatchObject({ affected: false });
   expect(check("1.2+CPU", "PyPI:build")).toMatchObject({ affected: true });
   expect(check("1.2", "PyPI:build")).toMatchObject({ affected: false });
+  expect(check("4.1.3rc1", "PyPI:app")).toMatchObject({ affected: true });
+  expect(check("4.1.3.post1", "PyPI:app")).toMatchObject({ affected: false });
 });
 
 test.each(["not found", "unreachable"])(
@@ -414,20 +413,127 @@ test("npm version lists and ranges agree with or without a leading v", () => {
   }
 });
 
-test("compares numeric Maven releases and ordered prereleases conservatively", () => {
-  const affected = (version: string, fixed: string) =>
-    affectedByOsvEntry("Maven", version, {
-      ranges: [
-        { type: "ECOSYSTEM", events: [{ introduced: "1.0-beta2" }, { fixed }] },
-      ],
-    });
+function ecosystemRange<T>(events: T[]) {
+  return { ranges: [{ type: "ECOSYSTEM", events }] };
+}
+
+test("evaluates disjoint OSV intervals in release order", () => {
+  const entry = ecosystemRange([
+    { fixed: "4.10" },
+    { introduced: "4.9" },
+    { introduced: "0" },
+    { fixed: "3.0" },
+  ]);
+  const affected = (version: string) =>
+    affectedByOsvEntry("PyPI", version, entry);
+  expect(affected("0.dev1")).toBe(true);
+  expect(affected("3")).toBe(false);
+  expect(affected("4.9")).toBe(true);
+  expect(affected("4.10")).toBe(false);
+});
+
+test("OSV limits apply across the whole timeline", () => {
+  const affected = (version: string, limit: string) => {
+    const entry = ecosystemRange([
+      { introduced: "0" },
+      { limit: "2" },
+      { limit },
+      { fixed: "4" },
+      { introduced: "6" },
+    ]);
+    return affectedByOsvEntry("PyPI", version, entry);
+  };
+  expect(affected("2", "3")).toBe(true);
+  expect(affected("6", "6")).toBe(false);
+  expect(affected("6", "*")).toBe(true);
+  expect(affected("6", "unknown")).toBeUndefined();
+});
+
+test("incompatible OSV transitions cannot exclude a release", () => {
+  for (const conflict of [{ fixed: "1.0" }, { last_affected: "3" }]) {
+    const entry = ecosystemRange([
+      { introduced: "1" },
+      conflict,
+      { fixed: "4" },
+    ]);
+    expect(affectedByOsvEntry("PyPI", "2.5", entry)).toBeUndefined();
+  }
+});
+
+test("uses Maven's qualifier order to decide which releases include a fix", () => {
+  const affected = (version: string, fixed: string) => {
+    const entry = ecosystemRange([{ introduced: "1.0-beta2" }, { fixed }]);
+    return affectedByOsvEntry("Maven", version, entry);
+  };
   expect(affected("1.0-alpha3", "1.1.0")).toBe(false);
-  expect(affected("1.0-M2", "1.0-M10")).toBe(true);
+  expect(affected("1.0M2", "1.0-M10")).toBe(true);
   expect(affected("1.0-rc1", "1")).toBe(true);
   expect(affected("1.10.0", "1.9.3")).toBe(false);
   expect(affected("1.1", "1.1.0")).toBe(false);
-  expect(affected("1.0.1-VENDOR", "1.2.0")).toBeUndefined();
+  expect(affected("1.2.4", "1.2.3.jre8")).toBe(false);
+  expect(affected("1.2.jre8", "1.2-JRE11")).toBe(true);
+  expect(affected("1.2.CR1", "1.2-rc1")).toBe(false);
+  expect(affected("1.2-sp2", "1.2.vendor1")).toBe(true);
+  expect(affected("1.2.Final", "1.2")).toBe(false);
+  expect(affected("1.2", "1.2.RELEASE")).toBe(false);
+  expect(affected("1.2-jre1", "1.2-final1")).toBe(true);
+  expect(affected("1.2.vendor", "1.2")).toBe(false);
+  expect(affected("1.2-a", "1.2-beta")).toBe(false);
+  expect(affected("1.0000000000.1", "1.1.1")).toBeUndefined();
+  expect(affected("1.0.1-vendor-2", "1.2")).toBeUndefined();
 });
+
+test.each([
+  ["NuGet", "12.0.3", "13.0.1", true],
+  ["NuGet", "13.0.3", "13.0.1", false],
+  ["NuGet", "4.7.0.0", "4.7", false],
+  ["NuGet", "6.0.0-Preview.2", "6.0.0-preview.10", true],
+  ["NuGet", "6.0.0-rc.1", "6.0.0", true],
+  ["NuGet", "6.0.0+build.5", "6.0.0", false],
+  ["NuGet", "1.0.0.0.1", "2.0", undefined],
+  ["NuGet", "1.0-\u212a", "2.0", undefined],
+  ["RubyGems", "2.2.6.1", "2.2.6.2", true],
+  ["RubyGems", "2.2.6.4", "2.2.6.2", false],
+  ["RubyGems", "3.0.0.rc1", "3.0", true],
+  ["RubyGems", "3.0.0.beta10", "3.0.beta2", false],
+  ["RubyGems", "1.16.2-x86_64-linux", "1.16.2", false],
+  ["RubyGems", "1.16.1-java", "1.16.2", true],
+  ["RubyGems", "1.16.2-rc1-java", "1.16.2", true],
+  ["RubyGems", "1.16.2-javascript", "1.16.2", true],
+  ["RubyGems", "1.16.2-universal-java-1.8", "1.16.2", false],
+  ["RubyGems", "1.0_1", "2.0", undefined],
+  ["RubyGems", "1.0" + "-java".repeat(1000) + "!", "1.0", undefined],
+  ["Packagist", "v7.4.4", "7.4.5", true],
+  ["Packagist", "7.4.5", "v7.4.5.0", false],
+  ["Packagist", "1.0.0-beta2", "1.0-BETA10", true],
+  ["Packagist", "1.0.0-RC1", "1.0.0-beta3", false],
+  ["Packagist", "2.4.6", "2.4.6-p1", true],
+  ["Packagist", "2.4.6-p2", "2.4.6-p1", false],
+  ["Packagist", "dev-main", "1.0", undefined],
+  ["Packagist", "1.0", "1.0-beta" + "1".repeat(26) + "x", undefined],
+  ["Packagist", "1.0-beta12.3", "1.0-beta12.10", true],
+] as const)(
+  "%s release %s with a fix in %s: affected is %p",
+  (ecosystem, version, fixed, affected) => {
+    const entry = ecosystemRange([{ introduced: "0" }, { fixed }]);
+    expect(affectedByOsvEntry(ecosystem, version, entry)).toBe(affected);
+  },
+);
+
+test.each([
+  ["NuGet", "4.7.0.0", "4.7"],
+  ["RubyGems", "1.16.2-x86_64-linux", "1.16.2"],
+  ["Packagist", "v7.4.4", "7.4.4"],
+] as const)(
+  "%s recognizes equivalent listed releases",
+  (ecosystem, v, alias) => {
+    const check = (...versions: string[]) =>
+      affectedByOsvEntry(ecosystem, v, { versions });
+    expect(check("unknown", alias)).toBe(true);
+    expect(check("0.1")).toBe(false);
+    expect(check("unknown")).toBeUndefined();
+  },
+);
 
 test("a frozen PyPI version list only excludes releases it can compare", () => {
   const pkg = { ecosystem: "PyPI", name: "example" };
@@ -475,10 +581,18 @@ test("Python sink ranges respect release boundaries and local build labels", () 
   expect(affected("2.1+cpu", "==2.1")).toBe(true);
   expect(affected("2.1+cpu", ">=2.1+cpu")).toBeUndefined();
   expect(affected("1.0rc2", ">1.0rc1,<1.1")).toBe(true);
+  for (const suffix of ["+cpu", ".post1"]) {
+    expect(affected("1.0rc1" + suffix, ">1.0rc1")).toBe(false);
+    expect(affected("1.0" + suffix, ">1.0rc1")).toBe(true);
+  }
   expect(affected("1.0rc2", "<1.0")).toBe(false);
   expect(affected("1.0.post1", ">1.0")).toBe(false);
   expect(affected("1.0.poſt1", ">1.0")).toBeUndefined();
   expect(affected("1.0+K", "==1.0+k")).toBeUndefined();
   expect(affected("1.0.post1.dev1", "<1.0.post1")).toBe(false);
   expect(affected("1.0.dev1", ">=1.0.dev0,<=1.0")).toBe(true);
+  expect(affected("1.5", ">=1.0, <2, ")).toBe(true);
+  expect(affected("2.0", ">=1.0, <2,")).toBe(false);
+  for (const invalid of [",", ",>=1", ">=1,,", ">=1, ,<2,"])
+    expect(affected("1.5", invalid)).toBeUndefined();
 });

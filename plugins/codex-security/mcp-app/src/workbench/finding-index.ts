@@ -1,3 +1,4 @@
+import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
@@ -10,36 +11,27 @@ import {
   readHistory,
   requireSupportedHistory,
 } from "./database";
-import { findingGroups, indexedScans } from "./finding-groups";
+import {
+  findingGroups,
+  indexedScans,
+  openFindingCount,
+} from "./finding-groups";
 import { repositoryScope, repositoryScopeReader } from "./repository-scope";
 import {
   registerScanTime,
+  repositoryScanColumns,
   scanStartKey,
   scanSummary,
   scanSummaryColumns,
 } from "./scan-summary";
-import { caseFold, folderName, stripScanText } from "./scan-text";
+import { caseFold, folded, folderName, stripScanText } from "./scan-text";
 
-type Filters = {
-  limit?: number;
-  offset?: number;
-  query?: string;
-  status?: string;
-  targetId?: string;
-};
-export type GlobalFindings = Filters & {
-  severity?: string;
+export type GlobalFindings = lists.Fields<typeof lists.globalFindings> & {
   repository?: string;
 };
-export type RepositoryList = Filters & { sort?: string };
+export type RepositoryList = lists.Fields<typeof lists.repositories>;
 
-export const severityOrder = [
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "informational",
-];
+export const severityOrder: readonly string[] = lists.findingChoices.severity;
 const rank = (level: string) =>
   severityOrder.includes(level) ? severityOrder.indexOf(level) : 5;
 
@@ -53,19 +45,10 @@ function readIndex<T>(
   });
 }
 
-export function validPage({ limit = 20, offset = 0 }: Filters) {
-  return (
-    Number.isSafeInteger(limit) &&
-    limit > 0 &&
-    Number.isSafeInteger(offset) &&
-    offset >= 0
-  );
-}
-
 function matches(query: string, ...fields: (string | null)[]) {
   return (
     !query ||
-    fields.some((field) => field !== null && caseFold(field).includes(query))
+    fields.some((field) => field !== null && folded(field).includes(query))
   );
 }
 
@@ -76,8 +59,8 @@ export function findingSearch(
   query: string,
 ) {
   database.function("finding_matches", { deterministic: true }, (value) => {
-    const folded = caseFold(decoder.decode(value as Uint8Array));
-    return Number(folded.includes(query));
+    const text = folded(decoder.decode(value as Uint8Array));
+    return Number(text.includes(query));
   });
   return `(finding_matches(CAST(o.title AS BLOB)) OR finding_matches(CAST(o.summary AS BLOB))
         OR EXISTS (SELECT 1 FROM finding_locations l WHERE l.occurrence_id = o.id
@@ -99,11 +82,9 @@ export async function listGlobalFindings(
   request: GlobalFindings,
 ) {
   if (
-    !validPage(request) ||
-    (request.severity !== undefined &&
-      !severityOrder.includes(request.severity)) ||
-    (request.status !== undefined &&
-      !["closed", "open"].includes(request.status)) ||
+    !lists.pagination.validate(request) ||
+    !lists.globalFindings.severity.validate(request.severity) ||
+    !lists.globalFindings.status.validate(request.status) ||
     (request.repository !== undefined &&
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
@@ -118,7 +99,7 @@ export async function listGlobalFindings(
     projectionAvailable: true,
   };
   if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     let repository = request.repository;
     if (request.targetId !== undefined) {
@@ -249,11 +230,14 @@ type Repository = {
 
 function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   registerScanTime(database, decoder);
+  // SQLite converts JSON arguments to UTF-8, replacing malformed UTF-16.
+  // Keep the per-column decoder for databases using either UTF-16 encoding.
+  const packed = decoder.encoding === "utf-8";
   const rows = database.prepare(`
     SELECT CAST(targets.id AS BLOB) AS repository_id,
       CAST(targets.display_name AS BLOB) AS display_name,
       CAST(targets.current_path AS BLOB) AS current_path,
-      scans.completion_sequence, ${scanSummaryColumns}
+      scans.completion_sequence, ${packed ? repositoryScanColumns : scanSummaryColumns}
     FROM security_targets targets
     LEFT JOIN scans ON scans.target_id=targets.id AND scans.id IN (SELECT scan_id FROM scan_progress)
     LEFT JOIN scan_progress progress ON progress.scan_id=scans.id
@@ -280,6 +264,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
       const name = folderName(repository.targetPath);
       names.set(name, (names.get(name) ?? 0) + 1);
     }
+    if (packed) Object.assign(row, JSON.parse(String(row.scan_text)));
     if (row.id === null) continue;
     // Validate stored metadata even when this scan will not be displayed.
     const summary = scanSummary(row);
@@ -306,13 +291,9 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
 export async function listRepositories(path: string, request: RepositoryList) {
   const { sort, offset = 0, limit = offset ? 20 : undefined, status } = request;
   if (
-    !validPage(request) ||
-    (sort !== undefined &&
-      !["updated_asc", "updated_desc", "name_asc", "name_desc"].includes(
-        sort,
-      )) ||
-    (status !== undefined &&
-      !["scanned", "not_scanned", "open_findings"].includes(status))
+    !lists.pagination.validate(request) ||
+    !lists.repositories.sort.validate(sort) ||
+    !lists.repositories.status.validate(status)
   )
     throw new Error("Invalid repository filters or pagination.");
   function page(all: Repository[]) {
@@ -327,7 +308,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
     };
   }
   if (!lstatSync(path, { throwIfNoEntry: false })) return page([]);
-  const query = caseFold(stripScanText(request.query ?? ""));
+  const query = folded(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     const rows = repositorySummaries(database, decoder);
     const counts = new Map<string, number>();
@@ -352,10 +333,7 @@ export async function listRepositories(path: string, request: RepositoryList) {
       const generation = JSON.stringify(scope.values);
       let count = counts.get(generation);
       if (count === undefined) {
-        const index = findingGroups(database, scope);
-        count = 0;
-        for (const group of index.groups.values())
-          if (index.status(group) === "open") count++;
+        count = openFindingCount(database, scope);
         counts.set(generation, count);
       }
       repository.openFindingsCount = count;

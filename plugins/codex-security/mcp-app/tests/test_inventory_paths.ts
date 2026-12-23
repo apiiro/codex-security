@@ -4,6 +4,7 @@ import fs from "node:fs";
 import childProcess from "node:child_process";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveEnvironment } from "./support/environment.ts";
 import {
   createSourceSampler,
   PREVIEW_READ_BYTES,
@@ -206,7 +207,7 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const names = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"];
-    const saved = names.map((name) => [name, process.env[name]] as const);
+    const restore = saveEnvironment(names);
     try {
       for (const name of names) process.env[name] = "/fixture/libraries";
       const argument = "raw-\udcff";
@@ -226,10 +227,7 @@ test(
           assert.equal(process.env[name], "/fixture/libraries");
       }
     } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
+      restore();
     }
   },
 );
@@ -429,4 +427,14 @@ test("Git returns only requested preview text and checks the whole blob for bina
       { binary: false, preview: "ré" },
     ],
   );
+});
+
+test("multiline previews keep whole code points and literal ellipses within the shared budget", () => {
+  const data = Buffer.from(" \r\nαβ\rx\n...\n😀😃\n  ");
+  assert.equal(renderTextPreview(data, 11), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 14), "α\nx\n...\n");
+  assert.equal(renderTextPreview(data, 15), "αβ\nx\n...\n😀");
+  const literals = Buffer.from("...\n...\nx");
+  assert.equal(renderTextPreview(literals, 8), "...\n...\n");
+  assert.equal(renderTextPreview(literals, 7), "...\n...");
 });
